@@ -19,7 +19,8 @@
 #include "be/dsp/ModMatrix.h"
 
 //==============================================================================
-class RdhSynthAudioProcessor : public juce::AudioProcessor
+class RdhSynthAudioProcessor : public juce::AudioProcessor,
+                               private juce::ValueTree::Listener
 {
 public:
     //==========================================================================
@@ -84,6 +85,12 @@ public:
     static constexpr const char* PRESET_VERSION_KEY   = "rdh_version";
     static constexpr const char* PRESET_VERSION_VALUE = "2.0";
 
+    // FM algorithm-set schema: a non-parameter state property. Absent or "v20"
+    // selects the original 4 algorithms (every existing preset); "v21" selects
+    // the 6-operator DX7 set. Saved with the state like any other property.
+    static constexpr const char* FM_ALGO_SCHEMA_KEY = "fmAlgoSchema";
+    static constexpr const char* FM_ALGO_SCHEMA_DX7 = "v21";
+
 private:
     //==========================================================================
     static constexpr int NUM_VOICES = 16;
@@ -110,7 +117,7 @@ private:
 
         // [op][field]: ratio, detune, level, attack, decay, sustain, release,
         //              vel_sens, key_scale — same order as OperatorParams fields.
-        std::atomic<float>* fmOp[4][9] = {};
+        std::atomic<float>* fmOp[rdh::synth::FMEngine::MAX_OPERATORS][9] = {};
 
         // Modulation system: [lfo][rate,depth,wave,phase,sync,retrig],
         // [slot][source,dest,amount,curve,enable].
@@ -122,6 +129,14 @@ private:
     };
     ParamPtrs pp;
     void resolveParamPtrs();
+
+    // The schema property is mirrored into an atomic so the audio thread never
+    // reads the state tree. Listening on the tree covers every load path
+    // (host state, preset file dialog, offline renderer) with one implementation.
+    std::atomic<int> fmAlgoSet { 0 };   // rdh::synth::FMEngine::AlgoSet
+    void refreshFmAlgoSet();
+    void valueTreeRedirected (juce::ValueTree&) override;
+    void valueTreePropertyChanged (juce::ValueTree&, const juce::Identifier&) override;
 
     //==========================================================================
     // Instance-level modulation, evaluated once per

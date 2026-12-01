@@ -5,6 +5,8 @@
       Phase 1: 2-OP, fixed OP2(mod) → OP1(carrier).
       Phase 2 (Sprint 1): 4-OP, 4 selectable algorithms, OP4 feedback,
                           wavetable oscillator, Key Scaling, C-4 ADSR guard.
+      Phase 3: selectable algorithm set — the original 4 (default, unchanged)
+               or the 6-OP DX7 set of 32 (Dx7Algorithms.h).
     Anti-aliasing: 4× oversampling at ≤48 kHz, 2× at ≤96 kHz, 1× above.
     Namespace: rdh::synth (REQ-COMPAT-019).
     
@@ -14,6 +16,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "WaveTable.h"
+#include "Dx7Algorithms.h"
 #include <array>
 #include <cmath>
 
@@ -113,14 +116,18 @@ private:
 };
 
 //==============================================================================
-// FMEngine – 4-OP matrix-based engine. Default state reproduces Phase 1
-// (2-OP OP2→OP1) so existing v2.0 FM presets sound unchanged.
+// FMEngine – matrix-based engine, up to 6 operators. Default state reproduces
+// Phase 1 (2-OP OP2→OP1) so existing v2.0 FM presets sound unchanged.
 //==============================================================================
 class FMEngine
 {
 public:
-    static constexpr int MAX_OPERATORS = 6;   // Phase 3 headroom
-    static constexpr int FB_OP         = 3;   // OP4 carries the single feedback loop
+    static constexpr int MAX_OPERATORS = 6;
+    static constexpr int FB_OP         = 3;   // original set: OP4 carries the single feedback loop
+
+    // Which algorithm table fm_algorithm indexes. LegacyV20 is the default and
+    // is what every preset without the DX7 schema uses.
+    enum class AlgoSet { LegacyV20 = 0, Dx7V21 = 1 };
 
     FMEngine() { initPhase1Default(); }
 
@@ -212,12 +219,30 @@ public:
                                          * (double) ratioFactorPerOp[i]);
     }
 
-    // Select one of the 4 algorithms. Builds the
-    // connection matrix / carrier flags / process order. Called on the message
-    // thread; no per-sample topological work (REQ-FM-011).
+    // Takes effect at the next setAlgorithm() call (the processor sends both
+    // every block, set first).
+    void setAlgorithmSet (AlgoSet s) noexcept { algoSet = s; }
+
+    // Select an algorithm from the current set. Builds the connection matrix /
+    // carrier flags / process order / feedback operator; no per-sample
+    // topological work (REQ-FM-011).
     void setAlgorithm (int id) noexcept
     {
         clearTopology();
+        if (algoSet == AlgoSet::Dx7V21)
+        {
+            applyDx7Algorithm (id);
+            return;
+        }
+
+        // Leaving the DX7 set: OP5/OP6 are no longer processed or released from
+        // here on, so silence them now — a held envelope would otherwise
+        // resume, with no note attached, when the DX7 set comes back.
+        if (activeOpCount > 4)
+            for (int i = 4; i < MAX_OPERATORS; ++i)
+                ops[(size_t) i].reset();
+
+        feedbackOp    = FB_OP;
         activeOpCount = 4;
         // process order: modulators (OP4..) before carriers — valid for all below
         processOrder[0] = 3; processOrder[1] = 2; processOrder[2] = 1; processOrder[3] = 0;
@@ -259,7 +284,7 @@ public:
                 for (int m = 0; m < activeOpCount; ++m)
                     if (algorithm[(size_t) m][(size_t) op]) modInput += out[(size_t) m];
 
-                const float fb = (op == FB_OP) ? feedbackAmount * ops[(size_t) op].prevAvg() : 0.0f;
+                const float fb = (op == feedbackOp) ? feedbackAmount * ops[(size_t) op].prevAvg() : 0.0f;
                 out[(size_t) op] = ops[(size_t) op].process (modInput + fb);
             }
 
@@ -276,6 +301,24 @@ private:
     {
         for (auto& row : algorithm) row.fill (false);
         for (auto& c : isCarrier)   c = false;
+    }
+
+    // DX7 set: all 6 operators, evaluated OP6 → OP1. A DX7 modulator always has
+    // a higher number than its target (checked at compile time in
+    // Dx7Algorithms.h), so descending order satisfies every dependency.
+    void applyDx7Algorithm (int id) noexcept
+    {
+        const Dx7Algorithm& a = DX7_ALGORITHMS[(size_t) juce::jlimit (0, NUM_DX7_ALGORITHMS - 1, id)];
+        activeOpCount = MAX_OPERATORS;
+        orderCount    = MAX_OPERATORS;
+        feedbackOp    = a.feedbackOp;
+        for (int op = 0; op < MAX_OPERATORS; ++op)
+        {
+            processOrder[op]       = MAX_OPERATORS - 1 - op;
+            isCarrier[(size_t) op] = a.isCarrier (op);
+            for (int m = 0; m < MAX_OPERATORS; ++m)
+                algorithm[(size_t) m][(size_t) op] = a.modulates (m, op);
+        }
     }
 
     void initPhase1Default() noexcept
@@ -303,6 +346,8 @@ private:
     int    processOrder[MAX_OPERATORS] = { 1, 0, 0, 0, 0, 0 };
     int    orderCount     = 2;
     int    activeOpCount  = 2;
+    int    feedbackOp     = FB_OP;
+    AlgoSet algoSet       = AlgoSet::LegacyV20;
     bool   enabled        = false;
     float  outputLevel    = 1.0f;
     float  feedbackAmount = 0.0f;

@@ -267,6 +267,7 @@ public:
     //==========================================================================
     void setFMEnabled        (bool e)  { fmEngine.setEnabled (e); }
     void setFMOutputLevel    (float l) { fmEngine.setOutputLevel (l); }
+    void setFMAlgorithmSet   (rdh::synth::FMEngine::AlgoSet s) { fmEngine.setAlgorithmSet (s); }
     void setFMAlgorithm      (int a)   { fmEngine.setAlgorithm (a); }
     void setFMFeedback       (float f) { fmEngine.setFeedback (f); }
     void setFMOperatorParams (int idx, const rdh::synth::OperatorParams& p)
