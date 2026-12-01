@@ -6,6 +6,9 @@
 
 分離のコツ: amp(OSC) を sustain=0/decay 短で減衰させ、FM/Noise の独立 EG を
 sustain させることで、保持中は新機能だけが鳴る。
+
+DX7 アルゴリズム集合(6-OP・32 種)を使うプリセットは root に fmAlgoSchema="v21" を付ける。
+属性が無いプリセットは従来の 4 アルゴリズム集合で読み込まれる。
 """
 import os
 
@@ -37,7 +40,7 @@ TEST_BASE = {
 }
 
 def fm_ops(levels, ratios, sustain=1.0):
-    """4 オペレーターの level/ratio/sustain を一括設定。"""
+    """オペレーター(4 または 6 個)の level/ratio/sustain を一括設定。"""
     d = {}
     for i, (lv, rt) in enumerate(zip(levels, ratios), start=1):
         d[f"fm_op{i}_level"] = lv
@@ -64,6 +67,15 @@ PRESETS = {
     "test-fm-feedback":        {**FM_BASE, "fm_algorithm": 0, "fm_feedback": 0.85, **fm_ops([0.8, 0.4, 0.4, 0.7], [1, 2, 3, 1])},
 }
 
+# DX7 集合(fmAlgoSchema="v21")のテスト。fm_algorithm は DX7 番号 − 1。
+DX7_PRESETS = {
+    "test-dx7-algo1-stacks":    {**FM_BASE, "fm_algorithm": 0,  **fm_ops([0.8, 0.5, 0.7, 0.5, 0.4, 0.3], [1, 2, 1, 3, 2, 5])},
+    "test-dx7-algo5-3pairs":    {**FM_BASE, "fm_algorithm": 4,  "fm_feedback": 0.4,
+                                 **fm_ops([0.7, 0.5, 0.6, 0.4, 0.5, 0.6], [1, 1, 2, 2.01, 3, 7])},
+    "test-dx7-algo16-1carrier": {**FM_BASE, "fm_algorithm": 15, **fm_ops([0.8, 0.4, 0.4, 0.3, 0.3, 0.3], [1, 1, 2, 3, 4, 1])},
+    "test-dx7-algo32-additive": {**FM_BASE, "fm_algorithm": 31, **fm_ops([0.7, 0.5, 0.4, 0.3, 0.25, 0.2], [1, 2, 3, 4, 5, 6])},
+}
+
 def fmt(v):
     if isinstance(v, bool):
         return "1.0" if v else "0.0"
@@ -71,12 +83,14 @@ def fmt(v):
         return f"{float(v)}"
     return repr(float(v))
 
-def build_xml(overrides):
+def build_xml(overrides, schema=None):
     params = dict(DEFAULTS)
     params.update(TEST_BASE)
     params.update(overrides)
+    root = '<Parameters rdh_version="2.0">' if schema is None \
+        else f'<Parameters rdh_version="2.0" fmAlgoSchema="{schema}">'
     lines = ['<?xml version="1.0" encoding="UTF-8"?>',
-             '', '<Parameters rdh_version="2.0">']
+             '', root]
     for pid, val in params.items():
         lines.append(f'  <PARAM id="{pid}" value="{fmt(val)}"/>')
     lines.append('</Parameters>')
@@ -84,10 +98,12 @@ def build_xml(overrides):
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    for name, ov in PRESETS.items():
+    jobs = [(n, ov, None) for n, ov in PRESETS.items()] \
+         + [(n, ov, "v21") for n, ov in DX7_PRESETS.items()]
+    for name, ov, schema in jobs:
         path = os.path.join(here, name + ".rdhs")
         with open(path, "w", encoding="utf-8") as f:
-            f.write(build_xml(ov))
+            f.write(build_xml(ov, schema))
         print("wrote", os.path.basename(path))
 
 

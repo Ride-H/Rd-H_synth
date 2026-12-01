@@ -38,6 +38,29 @@ RdhSynthAudioProcessor::RdhSynthAudioProcessor()
     }
 
     resolveParamPtrs(); // one-time string-ID resolution (never on audio thread)
+
+    apvts.state.addListener (this);
+    refreshFmAlgoSet();
+}
+
+//==============================================================================
+void RdhSynthAudioProcessor::refreshFmAlgoSet()
+{
+    const bool dx7 = apvts.state.getProperty (FM_ALGO_SCHEMA_KEY).toString() == FM_ALGO_SCHEMA_DX7;
+    fmAlgoSet.store (dx7 ? (int) rdh::synth::FMEngine::AlgoSet::Dx7V21
+                         : (int) rdh::synth::FMEngine::AlgoSet::LegacyV20);
+}
+
+void RdhSynthAudioProcessor::valueTreeRedirected (juce::ValueTree& tree)
+{
+    if (tree == apvts.state)
+        refreshFmAlgoSet();
+}
+
+void RdhSynthAudioProcessor::valueTreePropertyChanged (juce::ValueTree& tree, const juce::Identifier& property)
+{
+    if (tree == apvts.state && property == juce::Identifier (FM_ALGO_SCHEMA_KEY))
+        refreshFmAlgoSet();
 }
 
 //==============================================================================
@@ -74,7 +97,7 @@ void RdhSynthAudioProcessor::resolveParamPtrs()
 
     static const char* opFields[9] = { "ratio", "detune", "level", "attack", "decay",
                                        "sustain", "release", "vel_sens", "key_scale" };
-    for (int o = 0; o < 4; ++o)
+    for (int o = 0; o < rdh::synth::FMEngine::MAX_OPERATORS; ++o)
         for (int f = 0; f < 9; ++f)
             pp.fmOp[o][f] = p ("fm_op" + juce::String (o + 1) + "_" + opFields[f]);
 
@@ -110,7 +133,10 @@ void RdhSynthAudioProcessor::resolveParamPtrs()
             pp.modSlot[s][f] = p ("mod_slot" + juce::String (s) + "_" + slotFields[f]);
 }
 
-RdhSynthAudioProcessor::~RdhSynthAudioProcessor() {}
+RdhSynthAudioProcessor::~RdhSynthAudioProcessor()
+{
+    apvts.state.removeListener (this);
+}
 
 //==============================================================================
 juce::AudioProcessorValueTreeState::ParameterLayout
@@ -177,8 +203,10 @@ RdhSynthAudioProcessor::createParameterLayout()
     layout.add (std::make_unique<juce::AudioParameterFloat> (
         "fm_output_level", "FM Output Level",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.5f));
-    // Algorithm 0–3 + OP4 feedback. Defaults reproduce the original 2-OP behaviour.
-    layout.add (std::make_unique<juce::AudioParameterInt>   ("fm_algorithm", "FM Algorithm", 0, 3, 0));
+    // Algorithm index. The original set uses 0–3 (OP4 feedback); the DX7 set
+    // (state property fmAlgoSchema="v21") uses 0–31. Saved values keep their
+    // meaning; defaults reproduce the original 2-OP behaviour.
+    layout.add (std::make_unique<juce::AudioParameterInt>   ("fm_algorithm", "FM Algorithm", 0, 31, 0));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
         "fm_feedback",     "FM Feedback",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.0f));
@@ -388,6 +416,28 @@ RdhSynthAudioProcessor::createParameterLayout()
         layout.add (std::make_unique<juce::AudioParameterBool>   (id + "_enable", lbl + " On",     false));
     }
 
+    // ======== FM OP5 / OP6 (numeric IDs 1050–1069) ========
+    // Used by the DX7 algorithm set only. Appended after every existing
+    // parameter; default level 0 keeps them silent until a preset sets them.
+    for (int o = 5; o <= 6; ++o)
+    {
+        const auto id  = "fm_op" + juce::String (o);
+        const auto lbl = "OP" + juce::String (o);
+        const juce::NormalisableRange<float> timeRange (0.001f, 10.0f, 0.001f, 0.4f);
+        const juce::NormalisableRange<float> unitRange (0.0f, 1.0f, 0.001f);
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_ratio",     lbl + " Ratio",
+            juce::NormalisableRange<float> (0.5f, 32.0f, 0.01f, 0.4f), 1.0f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_detune",    lbl + " Detune",
+            juce::NormalisableRange<float> (-100.0f, 100.0f, 0.1f),    0.0f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_level",     lbl + " Level",     unitRange, 0.0f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_attack",    lbl + " Attack",    timeRange, 0.001f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_decay",     lbl + " Decay",     timeRange, 0.2f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_sustain",   lbl + " Sustain",   unitRange, 0.7f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_release",   lbl + " Release",   timeRange, 0.3f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_vel_sens",  lbl + " Vel Sens",  unitRange, 0.5f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_key_scale", lbl + " Key Scale", unitRange, 0.0f));
+    }
+
     return layout;
 }
 
@@ -494,8 +544,11 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     const int   fmAlgo     = (int) *pp.fmAlgorithm;
     const float fmFeedback = *pp.fmFeedback;
 
-    rdh::synth::OperatorParams opp[4];
-    for (int o = 0; o < 4; ++o)
+    constexpr int numOps = rdh::synth::FMEngine::MAX_OPERATORS;
+    const auto fmSet = (rdh::synth::FMEngine::AlgoSet) fmAlgoSet.load (std::memory_order_relaxed);
+
+    rdh::synth::OperatorParams opp[numOps];
+    for (int o = 0; o < numOps; ++o)
     {
         auto& d = opp[o];
         d.ratio    = *pp.fmOp[o][0];
@@ -543,7 +596,7 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     float cutoffEff = cutoff, resoEff = resonance, volumeEff = volume;
     float pitchFactor = 1.0f;
-    float ratioFactor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    float ratioFactor[numOps] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     bool  voiceFilterPath = fenvOn;
 
     if (slotActive)
@@ -646,9 +699,10 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
         v->setFMEnabled        (fmEnable);
         v->setFMOutputLevel    (fmOutLevel);
+        v->setFMAlgorithmSet   (fmSet);
         v->setFMAlgorithm      (fmAlgo);
         v->setFMFeedback       (fmFeedback);
-        for (int o = 0; o < 4; ++o)
+        for (int o = 0; o < numOps; ++o)
             v->setFMOperatorParams (o, opp[o]);
 
         v->setNoiseEnabled    (noiseEnable);

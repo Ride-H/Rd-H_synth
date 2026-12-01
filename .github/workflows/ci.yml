@@ -22,7 +22,7 @@ concurrency:
 jobs:
   build-test:
     name: Test & build
-    runs-on: macos-14
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -50,6 +50,9 @@ jobs:
           assert n > 0 and peak > 1000, f"silent or empty render: frames={n} peak={peak}"
           print(f"smoke OK: frames={n} peak={peak} ({peak/8388607:.1%} FS)")
           PY
+
+      - name: Verify DX7 algorithm set (32 algorithms)
+        run: python3 test_presets/verify_dx7.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
       - name: Assemble Pages site (UI mockup)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'

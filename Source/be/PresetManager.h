@@ -97,6 +97,10 @@ inline void PresetManager::loadBuiltinPreset (int index)
     applyParam ("fm_enable",    0.0f);
     applyParam ("noise_enable", 0.0f);
 
+    // Built-ins use the original FM algorithm set: drop the DX7 schema a
+    // previously loaded preset may have left on the state.
+    apvts.state.removeProperty ("fmAlgoSchema", nullptr);
+
     switch (index)
     {
         case 0: // Default Lead

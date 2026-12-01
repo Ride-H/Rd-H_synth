@@ -18,14 +18,22 @@
     --preload <preset> : load this preset first, then the main one — reproduces a
                          running plugin loading presets in sequence (state-
                          pollution check; missing IDs must resolve to defaults).
+    --midload <preset> : load this preset while the note is held (at 30% of the
+                         duration), then load the main preset again after the
+                         note-off (at 80%). Exercises state changes on sounding
+                         and released voices.
     --dump-params      : after loading, print "PARAM <id>=<value>" for the
                          compatibility-relevant IDs and exit (no render / WAV).
+    --dump-dx7         : print the compiled DX7 algorithm table, one line per
+                         algorithm, and exit (no preset needed). Lets a script
+                         compare the table with an independent reference.
   ==============================================================================
 */
 
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 #include <chrono>
+#include <cmath>
 
 namespace
 {
@@ -72,10 +80,46 @@ namespace
         // Compatibility-relevant IDs: Phase-2 additions + the v1.x-migration toggles.
         for (const char* id : { "fm_enable", "fm_algorithm", "fm_feedback",
                                 "fm_op3_level", "fm_op4_level",
+                                "fm_op5_level", "fm_op6_level",
                                 "noise_enable", "noise_type",
                                 "waveType", "attack" })
             std::cout << "PARAM " << id << "="
                       << *proc.apvts.getRawParameterValue (id) << "\n";
+        std::cout << "STATE fmAlgoSchema="
+                  << proc.apvts.state.getProperty (RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY, "(absent)").toString()
+                  << "\n";
+
+        // Host save → load into a fresh instance (project save / reopen path).
+        juce::MemoryBlock saved;
+        proc.getStateInformation (saved);
+        RdhSynthAudioProcessor reopened;
+        reopened.setStateInformation (saved.getData(), (int) saved.getSize());
+        std::cout << "REOPENED fmAlgoSchema="
+                  << reopened.apvts.state.getProperty (RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY, "(absent)").toString()
+                  << " fm_algorithm=" << *reopened.apvts.getRawParameterValue ("fm_algorithm")
+                  << " fm_op6_level=" << *reopened.apvts.getRawParameterValue ("fm_op6_level") << "\n";
+    }
+
+    // "DX7 <n> edges=<m>><t>,... carriers=<c>,... fb=<op>" with 1-based operators.
+    void dumpDx7Table()
+    {
+        using namespace rdh::synth;
+        for (int n = 0; n < NUM_DX7_ALGORITHMS; ++n)
+        {
+            const auto& a = DX7_ALGORITHMS[n];
+            juce::StringArray edges, carriers;
+            for (int m = 5; m >= 0; --m)
+                for (int t = 5; t >= 0; --t)
+                    if (a.modulates (m, t))
+                        edges.add (juce::String (m + 1) + ">" + juce::String (t + 1));
+            for (int c = 0; c < 6; ++c)
+                if (a.isCarrier (c))
+                    carriers.add (juce::String (c + 1));
+            std::cout << "DX7 " << (n + 1)
+                      << " edges="    << edges.joinIntoString (",")
+                      << " carriers=" << carriers.joinIntoString (",")
+                      << " fb="       << (int) a.feedbackOp + 1 << "\n";
+        }
     }
 }
 
@@ -84,10 +128,16 @@ int main (int argc, char* argv[])
     juce::ScopedJuceInitialiser_GUI juceInit; // message manager for AudioProcessor
 
     const juce::ArgumentList args (argc, argv);
+    if (args.containsOption ("--dump-dx7"))
+    {
+        dumpDx7Table();
+        return 0;
+    }
     if (args.size() < 2)
     {
         std::cerr << "Usage: RdhRender <preset.rdhs> <out.wav> "
-                     "[--note N] [--secs S] [--sr SR] [--vel V]\n";
+                     "[--note N] [--secs S] [--sr SR] [--vel V]\n"
+                     "       RdhRender --dump-dx7\n";
         return 1;
     }
 
@@ -153,6 +203,14 @@ int main (int argc, char* argv[])
     // sample 0, all noteOff at 60% — exercises polyphony for the CPU benchmark.
     auto chordNote = [note] (int i) { return juce::jlimit (0, 127, note + i * 3); };
 
+    // --midload: swap presets between blocks, as a host or the preset dialog would.
+    juce::File midFile;
+    if (const int i = args.indexOfOption ("--midload"); i >= 0 && i + 1 < args.size())
+        midFile = args[i + 1].resolveAsExistingFile();
+    const int midLoadSample = (int) (totalSamples * 0.3);
+    const int reloadSample  = (int) (totalSamples * 0.8);
+    bool midLoaded = false, reloaded = false;
+
     int  pos = 0;
     bool noteOnSent = false, noteOffSent = false;
 
@@ -160,6 +218,21 @@ int main (int argc, char* argv[])
     while (pos < totalSamples)
     {
         const int n = juce::jmin (block, totalSamples - pos);
+
+        if (midFile.existsAsFile())
+        {
+            if (! midLoaded && pos >= midLoadSample)
+            {
+                if (! loadPreset (proc, midFile)) { std::cerr << "Failed to parse --midload preset\n"; return 1; }
+                midLoaded = true;
+            }
+            if (! reloaded && pos >= reloadSample)
+            {
+                loadPreset (proc, presetFile);
+                reloaded = true;
+            }
+        }
+
         juce::AudioBuffer<float> buf (2, n);
         buf.clear();
 
@@ -188,6 +261,18 @@ int main (int argc, char* argv[])
     const auto t1 = std::chrono::steady_clock::now();
 
     proc.releaseResources();
+
+    // A NaN/Inf would be written as an arbitrary integer and pass a peak check.
+    for (int ch = 0; ch < out.getNumChannels(); ++ch)
+    {
+        const float* d = out.getReadPointer (ch);
+        for (int i = 0; i < totalSamples; ++i)
+            if (! std::isfinite (d[i]))
+            {
+                std::cerr << "Non-finite sample at " << i << " (channel " << ch << ")\n";
+                return 2;
+            }
+    }
 
     if (bench)
     {

@@ -40,8 +40,11 @@ GUI・DAW なしでプリセットを WAV に描画する検証ツール。CI �
 cmake --build build --target RdhRender --parallel
 ./build/RdhRender_artefacts/Release/RdhRender <preset.rdhs> <out.wav> \
     [--note N] [--secs S] [--sr SR] [--vel V] [--poly P] [--bench] \
-    [--preload <preset>] [--dump-params]
+    [--preload <preset>] [--midload <preset>] [--dump-params]
+./build/RdhRender_artefacts/Release/RdhRender --dump-dx7   # DX7 アルゴリズム表を出力
 ```
+
+出力に NaN / Inf が含まれる場合は終了コード 2 で失敗します。
 
 例:
 
@@ -55,7 +58,13 @@ cmake --build build --target RdhRender --parallel
     test_presets/test-4op-algo0-chain.rdhs /dev/null --secs 5 --poly 8 --bench
 ```
 
-`test_presets/` に検証用プリセット（FM 4 アルゴリズム・フィードバック・White/Pink/Brown）があります。
+`test_presets/` に検証用プリセット（FM 4 アルゴリズム・フィードバック・DX7 集合・White/Pink/Brown）があります。
+
+DX7 アルゴリズム集合の検証（32 アルゴリズム・標準ライブラリのみ・20〜30 秒）:
+
+```sh
+python3 test_presets/verify_dx7.py ./build/RdhRender_artefacts/Release/RdhRender
+```
 
 ## CI と同じ検証をローカルで走らせる
 
