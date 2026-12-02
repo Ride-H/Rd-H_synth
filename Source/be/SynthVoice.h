@@ -270,6 +270,10 @@ public:
     void setFMAlgorithmSet   (rdh::synth::FMEngine::AlgoSet s) { fmEngine.setAlgorithmSet (s); }
     void setFMAlgorithm      (int a)   { fmEngine.setAlgorithm (a); }
     void setFMFeedback       (float f) { fmEngine.setFeedback (f); }
+    void setFMOperatorEg     (int idx, const rdh::synth::FMEngine::OperatorEgExtras& x)
+    {
+        fmEngine.setOperatorEg (idx, x);
+    }
     void setFMOperatorParams (int idx, const rdh::synth::OperatorParams& p)
     {
         fmEngine.setOperatorParams (idx, p);
@@ -286,6 +290,15 @@ public:
     void setNoiseEGParams   (float a, float d, float s, float r)
     {
         noiseGen.setEGParams (a, d, s, r);
+    }
+
+    // Offline diagnostics (read-only): whether a note is assigned, whether any
+    // envelope still rings, and the FM engine's envelope states.
+    juce::String describe() const
+    {
+        return juce::String ("playing=") + (getCurrentlyPlayingNote() >= 0 ? "1" : "0")
+             + " env=" + (anyEnvelopeActive() ? "1" : "0")
+             + " fm: " + fmEngine.describe();
     }
 
 private:

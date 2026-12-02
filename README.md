@@ -14,7 +14,7 @@ A polyphonic software synthesizer plugin with FM synthesis, colored noise, and a
 
 - **OSC セクション** — 3 オシレーター（Sine/Saw/Square/Tri）+ アンプ ADSR + ユニゾン（4声デチューン）+ ピッチエンベロープ
 - **FM エンジン** — 4 オペレーター・4 アルゴリズム・OP フィードバック・キースケーリング・OP 毎の独立 ADSR・オーバーサンプリング
-  - **DX7 アルゴリズム集合（エンジンのみ・UI 未対応）** — 6 オペレーター・DX7 の 32 アルゴリズム。プリセット単位で切り替え、既存プリセットの音は変わりません（[詳細](guide/architecture.md#fm-アルゴリズム集合)）
+  - **DX7 アルゴリズム集合（エンジンのみ・UI 未対応）** — 6 オペレーター・DX7 の 32 アルゴリズム・オペレーター毎の 4 時間 + 4 レベルのエンベロープ。プリセット単位で切り替え、既存プリセットの音は変わりません（[詳細](guide/architecture.md#fm-アルゴリズム集合)）
 - **ノイズ** — White / Pink / Brown（独立エンベロープ・Filter Send / Direct Out の 2 経路）
 - **フィルター** — IIR ローパス（Cutoff / Resonance）
 - **AI マッチ** — オーディオファイル（WAV/AIFF/FLAC）を解析して音色パラメーターに反映するワークフロー

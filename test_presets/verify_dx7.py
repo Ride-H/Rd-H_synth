@@ -12,7 +12,8 @@ DX7 アルゴリズム集合(fmAlgoSchema="v21")のオフライン検証。
   4. フィードバック: フィードバック量が効くのは、表が示すオペレーターだけ
   5. 健全性  : 全オペレーター最大レベル + 最大フィードバックで NaN/Inf が出ず、無音でもない
   6. 集合切替: 発音中に従来集合のプリセットへ切り替え、離鍵後に DX7 集合へ戻しても、
-               OP5 / OP6 が鳴り残らない
+               OP5 / OP6 が鳴り残らない。プリセットの再読込なしで集合だけを切り替えた
+               場合(--event)も、両方向で鳴り残らない
 
 REFERENCE はエンジンの表とは別に、公開されている DX7 互換実装 2 つ(Dexed / hexter)の
 アルゴリズム定義を突き合わせて書き起こしたもの。"m>t" は「OPm が OPt を変調する」。
@@ -142,6 +143,19 @@ def tail_peak(binary, workdir, main_preset, mid_preset):
     return max((abs(int.from_bytes(raw[i:i + 3], "little", signed=True)) for i in range(0, len(raw), 3)), default=0)
 
 
+def tail_peak_events(binary, workdir, preset_path, events):
+    """集合だけを途中で切り替えたとき(--event・再読込なし)の、末尾 15% のピーク(24bit 整数)。"""
+    wav = os.path.join(workdir, "switch_event.wav")
+    cmd = [binary, preset_path, wav, "--secs", "4", "--poly", "3", "--block", "64"]
+    for frac, value in events:
+        cmd += ["--event", str(frac), "fmAlgoSchema", value]
+    subprocess.run(cmd, check=True, capture_output=True)
+    with wave.open(wav, "rb") as w:
+        frames, width = w.getnframes(), w.getsampwidth() * w.getnchannels()
+        raw = w.readframes(frames)[int(frames * 0.85) * width:]
+    return max((abs(int.from_bytes(raw[i:i + 3], "little", signed=True)) for i in range(0, len(raw), 3)), default=0)
+
+
 def path_to_carrier(op, edges, carriers):
     """op から(接続をたどって)キャリアへ至る経路上のオペレーター集合。op 自身を含む。"""
     path = {op}
@@ -206,6 +220,10 @@ def main():
         for main, mid in ((dx7_preset, legacy_preset), (legacy_preset, dx7_preset)):
             peak = tail_peak(sys.argv[1], workdir, main, mid)
             check(peak == 0, f"集合切替: {os.path.basename(main)} ⇄ {os.path.basename(mid)} の後に音が残る(ピーク {peak})")
+        # 集合だけを切り替え(押鍵中に一方へ、離鍵後に元へ)。離鍵は全長の 60%。
+        for preset_path, there, back in ((dx7_preset, "-", "v21"), (legacy_preset, "v21", "-")):
+            peak = tail_peak_events(sys.argv[1], workdir, preset_path, [(0.3, there), (0.7, back)])
+            check(peak == 0, f"集合切替(--event): {os.path.basename(preset_path)} の後に音が残る(ピーク {peak})")
 
         failures.extend(r.failed)
         print(f"renders: {r.count}")

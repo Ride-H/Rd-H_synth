@@ -66,6 +66,16 @@ public:
     void setCurrentPresetName (const juce::String& n) { apvts.state.setProperty ("presetName", n, nullptr); }
     juce::String getCurrentPresetName() const { return apvts.state.getProperty ("presetName", {}).toString(); }
 
+    // Offline diagnostics (read-only, message thread, not while processing):
+    // one line per voice from RdhSynthVoice::describe().
+    juce::StringArray describeVoices() const
+    {
+        juce::StringArray lines;
+        for (size_t i = 0; i < voiceCache.size(); ++i)
+            lines.add ("VOICE " + juce::String ((int) i) + " " + voiceCache[i]->describe());
+        return lines;
+    }
+
     //==========================================================================
     // Public for UI components
     juce::AudioProcessorValueTreeState apvts;
@@ -86,10 +96,10 @@ public:
     static constexpr const char* PRESET_VERSION_VALUE = "2.0";
 
     // FM algorithm-set schema: a non-parameter state property. Absent or "v20"
-    // selects the original 4 algorithms (every existing preset); "v21" selects
-    // the 6-operator DX7 set. Saved with the state like any other property.
+    // selects the original 4 algorithms (every existing preset); "v21" (or a
+    // later "v<N>") selects the 6-operator DX7 set with its four-time /
+    // four-level envelopes. Saved with the state like any other property.
     static constexpr const char* FM_ALGO_SCHEMA_KEY = "fmAlgoSchema";
-    static constexpr const char* FM_ALGO_SCHEMA_DX7 = "v21";
 
 private:
     //==========================================================================
@@ -118,6 +128,9 @@ private:
         // [op][field]: ratio, detune, level, attack, decay, sustain, release,
         //              vel_sens, key_scale — same order as OperatorParams fields.
         std::atomic<float>* fmOp[rdh::synth::FMEngine::MAX_OPERATORS][9] = {};
+
+        // [op][field]: eg_level1, eg_time2, eg_level2, eg_level4 (DX7 set only).
+        std::atomic<float>* fmOpEg[rdh::synth::FMEngine::MAX_OPERATORS][4] = {};
 
         // Modulation system: [lfo][rate,depth,wave,phase,sync,retrig],
         // [slot][source,dest,amount,curve,enable].

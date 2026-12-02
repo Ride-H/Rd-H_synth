@@ -54,6 +54,17 @@ jobs:
       - name: Verify DX7 algorithm set (32 algorithms)
         run: python3 test_presets/verify_dx7.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
+      - name: Verify algorithm-set switching while notes sound
+        run: python3 test_presets/verify_switch.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
+      - name: Verify test presets cover every parameter
+        run: python3 test_presets/verify_params.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
+      - name: Envelope unit test
+        run: |
+          cmake --build build-ci --target RdhRateLevelEGTest --parallel 3
+          ./build-ci/RdhRateLevelEGTest
+
       - name: Assemble Pages site (UI mockup)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |

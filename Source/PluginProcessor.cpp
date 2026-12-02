@@ -44,9 +44,25 @@ RdhSynthAudioProcessor::RdhSynthAudioProcessor()
 }
 
 //==============================================================================
+// "v<N>" with no leading zero (or "v0") and at most 9 digits; N >= 21 selects
+// the DX7 set, so presets from later versions with a higher N still load in
+// the closest set this build knows. Anything else is the original set.
+static bool isDx7Schema (const juce::String& s)
+{
+    if (s.length() < 2 || s.length() > 10 || s[0] != 'v')
+        return false;
+    const auto digits = s.substring (1);
+    if (! digits.containsOnly ("0123456789") || (digits.length() > 1 && digits[0] == '0'))
+        return false;
+    return digits.getIntValue() >= 21;
+}
+
 void RdhSynthAudioProcessor::refreshFmAlgoSet()
 {
-    const bool dx7 = apvts.state.getProperty (FM_ALGO_SCHEMA_KEY).toString() == FM_ALGO_SCHEMA_DX7;
+    const auto value = apvts.state.getProperty (FM_ALGO_SCHEMA_KEY).toString();
+    const bool dx7   = isDx7Schema (value);
+    if (! dx7 && value.isNotEmpty() && value != "v20")
+        DBG ("fmAlgoSchema \"" << value << "\" not recognised: using the original algorithm set");
     fmAlgoSet.store (dx7 ? (int) rdh::synth::FMEngine::AlgoSet::Dx7V21
                          : (int) rdh::synth::FMEngine::AlgoSet::LegacyV20);
 }
@@ -101,6 +117,11 @@ void RdhSynthAudioProcessor::resolveParamPtrs()
         for (int f = 0; f < 9; ++f)
             pp.fmOp[o][f] = p ("fm_op" + juce::String (o + 1) + "_" + opFields[f]);
 
+    static const char* egFields[4] = { "level1", "time2", "level2", "level4" };
+    for (int o = 0; o < rdh::synth::FMEngine::MAX_OPERATORS; ++o)
+        for (int f = 0; f < 4; ++f)
+            pp.fmOpEg[o][f] = p ("fm_op" + juce::String (o + 1) + "_eg_" + egFields[f]);
+
     pp.noiseEnable     = p ("noise_enable");
     pp.noiseType       = p ("noise_type");
     pp.noiseLevel      = p ("noise_level");
@@ -139,6 +160,18 @@ RdhSynthAudioProcessor::~RdhSynthAudioProcessor()
 }
 
 //==============================================================================
+// Audio Unit hosts such as Logic identify parameters by their index, and JUCE
+// orders AU parameters by version hint, then by ID hash. Every parameter that
+// exists in the first public release carries hint 1; parameters added in a
+// later release must use a higher hint (2, 3, ...) so the indices of existing
+// parameters never change and saved automation keeps working.
+namespace
+{
+    constexpr int kFirstReleaseVersionHint = 1;
+    juce::ParameterID pid (const juce::String& id) { return { id, kFirstReleaseVersionHint }; }
+}
+
+//==============================================================================
 juce::AudioProcessorValueTreeState::ParameterLayout
 RdhSynthAudioProcessor::createParameterLayout()
 {
@@ -148,230 +181,231 @@ RdhSynthAudioProcessor::createParameterLayout()
 
     // Oscillators
     layout.add (std::make_unique<juce::AudioParameterChoice> (
-        "waveType",  "Wave Type",
+        pid ("waveType"),  "Wave Type",
         juce::StringArray { "Sine", "Saw", "Square", "Triangle" }, 1));
     layout.add (std::make_unique<juce::AudioParameterChoice> (
-        "waveType2", "Wave Type 2",
+        pid ("waveType2"), "Wave Type 2",
         juce::StringArray { "Sine", "Saw", "Square", "Triangle" }, 1));
-    layout.add (std::make_unique<juce::AudioParameterBool>   ("osc2Enable", "OSC 2 Enable", false));
+    layout.add (std::make_unique<juce::AudioParameterBool>   (pid ("osc2Enable"), "OSC 2 Enable", false));
     layout.add (std::make_unique<juce::AudioParameterChoice> (
-        "waveType3", "Wave Type 3",
+        pid ("waveType3"), "Wave Type 3",
         juce::StringArray { "Sine", "Saw", "Square", "Triangle" }, 2));
-    layout.add (std::make_unique<juce::AudioParameterBool>   ("osc3Enable", "OSC 3 Enable", false));
+    layout.add (std::make_unique<juce::AudioParameterBool>   (pid ("osc3Enable"), "OSC 3 Enable", false));
 
     // Amp ADSR
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "attack",  "Attack",  juce::NormalisableRange<float> (0.001f,  3.0f, 0.001f, 0.4f), 0.005f));
+        pid ("attack"),  "Attack",  juce::NormalisableRange<float> (0.001f,  3.0f, 0.001f, 0.4f), 0.005f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "decay",   "Decay",   juce::NormalisableRange<float> (0.001f,  3.0f, 0.001f, 0.4f), 0.2f));
+        pid ("decay"),   "Decay",   juce::NormalisableRange<float> (0.001f,  3.0f, 0.001f, 0.4f), 0.2f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "sustain", "Sustain", juce::NormalisableRange<float> (0.0f,    1.0f, 0.001f),        0.6f));
+        pid ("sustain"), "Sustain", juce::NormalisableRange<float> (0.0f,    1.0f, 0.001f),        0.6f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "release", "Release", juce::NormalisableRange<float> (0.001f,  5.0f, 0.001f, 0.4f), 0.3f));
+        pid ("release"), "Release", juce::NormalisableRange<float> (0.001f,  5.0f, 0.001f, 0.4f), 0.3f));
 
     // Filter
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "filterCutoff",    "Filter Cutoff",
+        pid ("filterCutoff"),    "Filter Cutoff",
         juce::NormalisableRange<float> (20.0f, 20000.0f, 1.0f, 0.25f), 8000.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "filterResonance", "Filter Resonance",
+        pid ("filterResonance"), "Filter Resonance",
         juce::NormalisableRange<float> (0.1f, 10.0f, 0.01f, 0.5f),    1.0f));
 
     // Unison
     layout.add (std::make_unique<juce::AudioParameterInt> (
-        "unisonVoices", "Unison Voices", 1, RdhSynthVoice::MAX_UNISON_VOICES, 1));
+        pid ("unisonVoices"), "Unison Voices", 1, RdhSynthVoice::MAX_UNISON_VOICES, 1));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "unisonDetune", "Unison Detune",
+        pid ("unisonDetune"), "Unison Detune",
         juce::NormalisableRange<float> (0.0f, 50.0f, 0.1f), 0.0f));
 
     // Pitch Envelope
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "pitchEnvAmount", "Pitch Env Amount",
+        pid ("pitchEnvAmount"), "Pitch Env Amount",
         juce::NormalisableRange<float> (-24.0f, 24.0f, 0.1f), 0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "pitchEnvAttack", "Pitch Env Attack",
+        pid ("pitchEnvAttack"), "Pitch Env Attack",
         juce::NormalisableRange<float> (0.001f, 2.0f, 0.001f, 0.4f), 0.01f));
 
     // Master volume
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "volume", "Volume",
+        pid ("volume"), "Volume",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.7f));
 
     // ======== FM Section (IDs 1000–1999) ========
 
-    layout.add (std::make_unique<juce::AudioParameterBool>  ("fm_enable",       "FM Enable",       false));
+    layout.add (std::make_unique<juce::AudioParameterBool>  (pid ("fm_enable"),       "FM Enable",       false));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_output_level", "FM Output Level",
+        pid ("fm_output_level"), "FM Output Level",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.5f));
     // Algorithm index. The original set uses 0–3 (OP4 feedback); the DX7 set
     // (state property fmAlgoSchema="v21") uses 0–31. Saved values keep their
     // meaning; defaults reproduce the original 2-OP behaviour.
-    layout.add (std::make_unique<juce::AudioParameterInt>   ("fm_algorithm", "FM Algorithm", 0, 31, 0));
+    layout.add (std::make_unique<juce::AudioParameterInt>   (pid ("fm_algorithm"), "FM Algorithm", 0, 31, 0));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_feedback",     "FM Feedback",
+        pid ("fm_feedback"),     "FM Feedback",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.0f));
 
     // OP1 (carrier)
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_ratio",    "OP1 Ratio",
+        pid ("fm_op1_ratio"),    "OP1 Ratio",
         juce::NormalisableRange<float> (0.5f, 32.0f, 0.01f, 0.4f), 1.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_detune",   "OP1 Detune",
+        pid ("fm_op1_detune"),   "OP1 Detune",
         juce::NormalisableRange<float> (-100.0f, 100.0f, 0.1f),    0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_level",    "OP1 Level",
+        pid ("fm_op1_level"),    "OP1 Level",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.7f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_attack",   "OP1 Attack",
+        pid ("fm_op1_attack"),   "OP1 Attack",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.001f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_decay",    "OP1 Decay",
+        pid ("fm_op1_decay"),    "OP1 Decay",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.2f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_sustain",  "OP1 Sustain",
+        pid ("fm_op1_sustain"),  "OP1 Sustain",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.7f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_release",  "OP1 Release",
+        pid ("fm_op1_release"),  "OP1 Release",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.3f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_vel_sens", "OP1 Vel Sens",
+        pid ("fm_op1_vel_sens"), "OP1 Vel Sens",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.5f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op1_key_scale", "OP1 Key Scale",
+        pid ("fm_op1_key_scale"), "OP1 Key Scale",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.0f));
 
     // OP2 (modulator)
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_ratio",    "OP2 Ratio",
+        pid ("fm_op2_ratio"),    "OP2 Ratio",
         juce::NormalisableRange<float> (0.5f, 32.0f, 0.01f, 0.4f), 2.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_detune",   "OP2 Detune",
+        pid ("fm_op2_detune"),   "OP2 Detune",
         juce::NormalisableRange<float> (-100.0f, 100.0f, 0.1f),    0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_level",    "OP2 Level",
+        pid ("fm_op2_level"),    "OP2 Level",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.5f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_attack",   "OP2 Attack",
+        pid ("fm_op2_attack"),   "OP2 Attack",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.001f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_decay",    "OP2 Decay",
+        pid ("fm_op2_decay"),    "OP2 Decay",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.3f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_sustain",  "OP2 Sustain",
+        pid ("fm_op2_sustain"),  "OP2 Sustain",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.5f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_release",  "OP2 Release",
+        pid ("fm_op2_release"),  "OP2 Release",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.4f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_vel_sens", "OP2 Vel Sens",
+        pid ("fm_op2_vel_sens"), "OP2 Vel Sens",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.5f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op2_key_scale", "OP2 Key Scale",
+        pid ("fm_op2_key_scale"), "OP2 Key Scale",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.0f));
 
     // OP3 — default level 0 so existing 2-OP presets are unchanged
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_ratio",    "OP3 Ratio",
+        pid ("fm_op3_ratio"),    "OP3 Ratio",
         juce::NormalisableRange<float> (0.5f, 32.0f, 0.01f, 0.4f), 1.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_detune",   "OP3 Detune",
+        pid ("fm_op3_detune"),   "OP3 Detune",
         juce::NormalisableRange<float> (-100.0f, 100.0f, 0.1f),    0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_level",    "OP3 Level",
+        pid ("fm_op3_level"),    "OP3 Level",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_attack",   "OP3 Attack",
+        pid ("fm_op3_attack"),   "OP3 Attack",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.001f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_decay",    "OP3 Decay",
+        pid ("fm_op3_decay"),    "OP3 Decay",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.2f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_sustain",  "OP3 Sustain",
+        pid ("fm_op3_sustain"),  "OP3 Sustain",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.7f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_release",  "OP3 Release",
+        pid ("fm_op3_release"),  "OP3 Release",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.3f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_vel_sens", "OP3 Vel Sens",
+        pid ("fm_op3_vel_sens"), "OP3 Vel Sens",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.5f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op3_key_scale", "OP3 Key Scale",
+        pid ("fm_op3_key_scale"), "OP3 Key Scale",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.0f));
 
     // OP4 — carries the feedback loop; default level 0
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_ratio",    "OP4 Ratio",
+        pid ("fm_op4_ratio"),    "OP4 Ratio",
         juce::NormalisableRange<float> (0.5f, 32.0f, 0.01f, 0.4f), 1.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_detune",   "OP4 Detune",
+        pid ("fm_op4_detune"),   "OP4 Detune",
         juce::NormalisableRange<float> (-100.0f, 100.0f, 0.1f),    0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_level",    "OP4 Level",
+        pid ("fm_op4_level"),    "OP4 Level",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_attack",   "OP4 Attack",
+        pid ("fm_op4_attack"),   "OP4 Attack",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.001f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_decay",    "OP4 Decay",
+        pid ("fm_op4_decay"),    "OP4 Decay",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.3f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_sustain",  "OP4 Sustain",
+        pid ("fm_op4_sustain"),  "OP4 Sustain",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.5f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_release",  "OP4 Release",
+        pid ("fm_op4_release"),  "OP4 Release",
         juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.4f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_vel_sens", "OP4 Vel Sens",
+        pid ("fm_op4_vel_sens"), "OP4 Vel Sens",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.5f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "fm_op4_key_scale", "OP4 Key Scale",
+        pid ("fm_op4_key_scale"), "OP4 Key Scale",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),       0.0f));
 
     // ======== Noise Section (IDs 2000–2099) ========
 
-    layout.add (std::make_unique<juce::AudioParameterBool>  ("noise_enable",      "Noise Enable",      false));
+    layout.add (std::make_unique<juce::AudioParameterBool>  (pid ("noise_enable"),      "Noise Enable",      false));
     layout.add (std::make_unique<juce::AudioParameterChoice> (
-        "noise_type", "Noise Type", juce::StringArray { "White", "Pink", "Brown" }, 0));
+        pid ("noise_type"), "Noise Type", juce::StringArray { "White", "Pink", "Brown" }, 0));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "noise_level",       "Noise Level",
+        pid ("noise_level"),       "Noise Level",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.5f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "noise_filter_send", "Noise Filter Send",
+        pid ("noise_filter_send"), "Noise Filter Send",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "noise_direct_out",  "Noise Direct Out",
+        pid ("noise_direct_out"),  "Noise Direct Out",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "noise_eg_attack",   "Noise EG Attack",
+        pid ("noise_eg_attack"),   "Noise EG Attack",
         juce::NormalisableRange<float> (0.0f, 10.0f, 0.001f, 0.4f), 0.001f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "noise_eg_decay",    "Noise EG Decay",
+        pid ("noise_eg_decay"),    "Noise EG Decay",
         juce::NormalisableRange<float> (0.0f, 10.0f, 0.001f, 0.4f), 0.1f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "noise_eg_sustain",  "Noise EG Sustain",
+        pid ("noise_eg_sustain"),  "Noise EG Sustain",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),        0.0f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "noise_eg_release",  "Noise EG Release",
+        pid ("noise_eg_release"),  "Noise EG Release",
         juce::NormalisableRange<float> (0.0f, 10.0f, 0.001f, 0.4f), 0.2f));
 
     // ======== Modulation system (LFO x2 / Mod Matrix / Filter Env) ========
-    // Defaults keep every path bypassed: amount 0, enable off → v0.1.13 bit-exact.
+    // Defaults keep every path bypassed: amount 0, enable off → output identical
+    // to the build before the modulation system existed.
 
     // Filter Env (numeric IDs 950–954)
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "filter_env_attack",  "Filter Env Attack",
+        pid ("filter_env_attack"),  "Filter Env Attack",
         juce::NormalisableRange<float> (0.001f, 3.0f, 0.001f, 0.4f), 0.005f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "filter_env_decay",   "Filter Env Decay",
+        pid ("filter_env_decay"),   "Filter Env Decay",
         juce::NormalisableRange<float> (0.001f, 3.0f, 0.001f, 0.4f), 0.2f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "filter_env_sustain", "Filter Env Sustain",
+        pid ("filter_env_sustain"), "Filter Env Sustain",
         juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f),         0.6f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "filter_env_release", "Filter Env Release",
+        pid ("filter_env_release"), "Filter Env Release",
         juce::NormalisableRange<float> (0.001f, 5.0f, 0.001f, 0.4f), 0.3f));
     layout.add (std::make_unique<juce::AudioParameterFloat> (
-        "filter_env_amount",  "Filter Env Amount",
+        pid ("filter_env_amount"),  "Filter Env Amount",
         juce::NormalisableRange<float> (-1.0f, 1.0f, 0.001f),        0.0f));
 
     // LFO 1/2 (numeric IDs 2200–2205 / 2210–2215)
@@ -379,21 +413,21 @@ RdhSynthAudioProcessor::createParameterLayout()
     {
         const auto n = juce::String (i);
         layout.add (std::make_unique<juce::AudioParameterFloat> (
-            "lfo" + n + "_rate", "LFO" + n + " Rate",
+            pid ("lfo" + n + "_rate"), "LFO" + n + " Rate",
             juce::NormalisableRange<float> (0.01f, 50.0f, 0.001f, 0.35f), 1.0f));
         layout.add (std::make_unique<juce::AudioParameterFloat> (
-            "lfo" + n + "_depth", "LFO" + n + " Depth",
+            pid ("lfo" + n + "_depth"), "LFO" + n + " Depth",
             juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 1.0f));
         layout.add (std::make_unique<juce::AudioParameterChoice> (
-            "lfo" + n + "_wave", "LFO" + n + " Wave",
+            pid ("lfo" + n + "_wave"), "LFO" + n + " Wave",
             juce::StringArray { "Sine", "Tri", "Saw", "Square", "S&H" }, 0));
         layout.add (std::make_unique<juce::AudioParameterFloat> (
-            "lfo" + n + "_phase", "LFO" + n + " Phase",
+            pid ("lfo" + n + "_phase"), "LFO" + n + " Phase",
             juce::NormalisableRange<float> (0.0f, 360.0f, 1.0f), 0.0f));
         layout.add (std::make_unique<juce::AudioParameterBool> (
-            "lfo" + n + "_sync",   "LFO" + n + " Sync",   false));
+            pid ("lfo" + n + "_sync"),   "LFO" + n + " Sync",   false));
         layout.add (std::make_unique<juce::AudioParameterBool> (
-            "lfo" + n + "_retrig", "LFO" + n + " Retrig", false));
+            pid ("lfo" + n + "_retrig"), "LFO" + n + " Retrig", false));
     }
 
     // Mod Matrix slots 0–15 (numeric IDs 2100+5s+{0..4}).
@@ -408,12 +442,12 @@ RdhSynthAudioProcessor::createParameterLayout()
     {
         const auto id  = "mod_slot" + juce::String (s);
         const auto lbl = "Mod S" + juce::String (s + 1);
-        layout.add (std::make_unique<juce::AudioParameterChoice> (id + "_source", lbl + " Source", modSources, 0));
-        layout.add (std::make_unique<juce::AudioParameterChoice> (id + "_dest",   lbl + " Dest",   modDests,   0));
-        layout.add (std::make_unique<juce::AudioParameterFloat>  (id + "_amount", lbl + " Amount",
+        layout.add (std::make_unique<juce::AudioParameterChoice> (pid (id + "_source"), lbl + " Source", modSources, 0));
+        layout.add (std::make_unique<juce::AudioParameterChoice> (pid (id + "_dest"),   lbl + " Dest",   modDests,   0));
+        layout.add (std::make_unique<juce::AudioParameterFloat>  (pid (id + "_amount"), lbl + " Amount",
             juce::NormalisableRange<float> (-1.0f, 1.0f, 0.001f), 0.0f));
-        layout.add (std::make_unique<juce::AudioParameterChoice> (id + "_curve",  lbl + " Curve",  modCurves,  0));
-        layout.add (std::make_unique<juce::AudioParameterBool>   (id + "_enable", lbl + " On",     false));
+        layout.add (std::make_unique<juce::AudioParameterChoice> (pid (id + "_curve"),  lbl + " Curve",  modCurves,  0));
+        layout.add (std::make_unique<juce::AudioParameterBool>   (pid (id + "_enable"), lbl + " On",     false));
     }
 
     // ======== FM OP5 / OP6 (numeric IDs 1050–1069) ========
@@ -425,17 +459,34 @@ RdhSynthAudioProcessor::createParameterLayout()
         const auto lbl = "OP" + juce::String (o);
         const juce::NormalisableRange<float> timeRange (0.001f, 10.0f, 0.001f, 0.4f);
         const juce::NormalisableRange<float> unitRange (0.0f, 1.0f, 0.001f);
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_ratio",     lbl + " Ratio",
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_ratio"),     lbl + " Ratio",
             juce::NormalisableRange<float> (0.5f, 32.0f, 0.01f, 0.4f), 1.0f));
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_detune",    lbl + " Detune",
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_detune"),    lbl + " Detune",
             juce::NormalisableRange<float> (-100.0f, 100.0f, 0.1f),    0.0f));
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_level",     lbl + " Level",     unitRange, 0.0f));
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_attack",    lbl + " Attack",    timeRange, 0.001f));
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_decay",     lbl + " Decay",     timeRange, 0.2f));
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_sustain",   lbl + " Sustain",   unitRange, 0.7f));
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_release",   lbl + " Release",   timeRange, 0.3f));
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_vel_sens",  lbl + " Vel Sens",  unitRange, 0.5f));
-        layout.add (std::make_unique<juce::AudioParameterFloat> (id + "_key_scale", lbl + " Key Scale", unitRange, 0.0f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_level"),     lbl + " Level",     unitRange, 0.0f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_attack"),    lbl + " Attack",    timeRange, 0.001f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_decay"),     lbl + " Decay",     timeRange, 0.2f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_sustain"),   lbl + " Sustain",   unitRange, 0.7f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_release"),   lbl + " Release",   timeRange, 0.3f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_vel_sens"),  lbl + " Vel Sens",  unitRange, 0.5f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "_key_scale"), lbl + " Key Scale", unitRange, 0.0f));
+    }
+
+    // ======== FM operator EG for the DX7 set (numeric IDs 1200–1259) ========
+    // With the DX7 algorithm set each operator's envelope has 4 times and 4
+    // levels. attack / decay / sustain / release keep their meaning (T1, T3,
+    // L3, T4); these add the peak level, a break point and the start/end
+    // level. The defaults give the ADSR shape. Ignored by the original set.
+    for (int o = 1; o <= 6; ++o)
+    {
+        const auto id  = "fm_op" + juce::String (o) + "_eg_";
+        const auto lbl = "OP" + juce::String (o) + " EG ";
+        const juce::NormalisableRange<float> unitRange (0.0f, 1.0f, 0.001f);
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "level1"), lbl + "Level 1", unitRange, 1.0f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "time2"),  lbl + "Time 2",
+            juce::NormalisableRange<float> (0.001f, 10.0f, 0.001f, 0.4f), 0.001f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "level2"), lbl + "Level 2", unitRange, 1.0f));
+        layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "level4"), lbl + "Level 4", unitRange, 0.0f));
     }
 
     return layout;
@@ -548,6 +599,17 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     const auto fmSet = (rdh::synth::FMEngine::AlgoSet) fmAlgoSet.load (std::memory_order_relaxed);
 
     rdh::synth::OperatorParams opp[numOps];
+
+    // DX7 set only: the four extra envelope values per operator.
+    rdh::synth::FMEngine::OperatorEgExtras egx[numOps];
+    if (fmSet == rdh::synth::FMEngine::AlgoSet::Dx7V21)
+        for (int o = 0; o < numOps; ++o)
+        {
+            egx[o].level1 = *pp.fmOpEg[o][0];
+            egx[o].time2  = *pp.fmOpEg[o][1];
+            egx[o].level2 = *pp.fmOpEg[o][2];
+            egx[o].level4 = *pp.fmOpEg[o][3];
+        }
     for (int o = 0; o < numOps; ++o)
     {
         auto& d = opp[o];
@@ -704,6 +766,9 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         v->setFMFeedback       (fmFeedback);
         for (int o = 0; o < numOps; ++o)
             v->setFMOperatorParams (o, opp[o]);
+        if (fmSet == rdh::synth::FMEngine::AlgoSet::Dx7V21)
+            for (int o = 0; o < numOps; ++o)
+                v->setFMOperatorEg (o, egx[o]);
 
         v->setNoiseEnabled    (noiseEnable);
         v->setNoiseType       (noiseType);

@@ -126,3 +126,10 @@ target_link_libraries(RdhRender
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags
 )
+
+# ==============================================================================
+# Unit test for the DX7-set operator envelope (plain C++17, no JUCE)
+# ==============================================================================
+add_executable(RdhRateLevelEGTest render/RateLevelEGTest.cpp)
+target_include_directories(RdhRateLevelEGTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source/be/dsp)
+target_compile_features(RdhRateLevelEGTest PRIVATE cxx_std_17)

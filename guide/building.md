@@ -40,9 +40,19 @@ GUI・DAW なしでプリセットを WAV に描画する検証ツール。CI �
 cmake --build build --target RdhRender --parallel
 ./build/RdhRender_artefacts/Release/RdhRender <preset.rdhs> <out.wav> \
     [--note N] [--secs S] [--sr SR] [--vel V] [--poly P] [--bench] \
-    [--preload <preset>] [--midload <preset>] [--dump-params]
-./build/RdhRender_artefacts/Release/RdhRender --dump-dx7   # DX7 アルゴリズム表を出力
+    [--preload <preset>] [--midload <preset>] [--dump-params] [--state-check] \
+    [--raw-f32 <path>] [--notes N --stagger S [--hold H]] [--event <frac> <id> <value>] [--dump-voices]
+./build/RdhRender_artefacts/Release/RdhRender --dump-dx7      # DX7 アルゴリズム表を出力
+./build/RdhRender_artefacts/Release/RdhRender --list-params   # 全パラメーターの ID・既定値・バージョンヒント
 ```
+
+| オプション | 内容 |
+|---|---|
+| `--raw-f32 <path>` | 出力を float32（ステレオ・リトルエンディアン）でも書き出す（量子化なしの比較用） |
+| `--notes N --stagger S [--hold H]` | 和音の代わりに N 個のノートを S 秒間隔で鳴らす（前の 16 音がまだ鳴っている間に 17 個目を鳴らすと、ボイスのスチールが起きる） |
+| `--event <frac> <id> <value>` | 全長の frac（0 以上 1 未満）の位置を含むブロックの先頭で、パラメーター 1 つか `fmAlgoSchema`（`-` で削除）だけを変える（複数指定可。範囲外・未知の ID はエラー） |
+| `--dump-voices` | 描画後に全ボイスの発音状態と、各 FM オペレーターのエンベロープの状態を出力 |
+| `--state-check` | 状態を保存して新しいインスタンスに復元し、全パラメーターと集合の指定が一致するかを確認 |
 
 出力に NaN / Inf が含まれる場合は終了コード 2 で失敗します。
 
