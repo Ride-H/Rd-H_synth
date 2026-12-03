@@ -77,7 +77,7 @@ namespace
 
     // Load a plain-XML .rdhs/.mss2 into the processor's APVTS, faithfully
     // mirroring PresetManager::loadPresetDialog / setStateInformation:
-    //   replaceState(tree)  +  (no rdh_version → force FM/Noise OFF, REQ-COMPAT-002).
+    //   replaceState(tree)  +  (no rdh_version → force FM/Noise OFF, as the plugin does for v1.x presets).
     // New Phase-2 IDs absent from the tree resolve to whatever the parameter
     // currently holds (JUCE replaceState semantics) — fresh proc = defaults.
     bool loadPreset (RdhSynthAudioProcessor& proc, const juce::File& file)
@@ -90,7 +90,7 @@ namespace
         const bool hasVersionTag = tree.hasProperty ("rdh_version");
         proc.apvts.replaceState (tree);
 
-        if (! hasVersionTag)   // v1.x: FM/Noise forced off (HC-1 / REQ-COMPAT-002)
+        if (! hasVersionTag)   // v1.x presets: FM/Noise forced off, as in the plugin
         {
             for (const char* id : { "fm_enable", "noise_enable" })
                 if (auto* p = proc.apvts.getParameter (id))
@@ -124,7 +124,8 @@ namespace
                   << " fm_op6_level=" << *reopened.apvts.getRawParameterValue ("fm_op6_level") << "\n";
     }
 
-    // "DX7 <n> edges=<m>><t>,... carriers=<c>,... fb=<op>" with 1-based operators.
+    // "DX7 <n> edges=<m>><t>,... carriers=<c>,... fb=<op> src=<op>" with 1-based
+    // operators (src = the operator whose output is fed back to fb).
     void dumpDx7Table()
     {
         using namespace rdh::synth;
@@ -142,7 +143,8 @@ namespace
             std::cout << "DX7 " << (n + 1)
                       << " edges="    << edges.joinIntoString (",")
                       << " carriers=" << carriers.joinIntoString (",")
-                      << " fb="       << (int) a.feedbackOp + 1 << "\n";
+                      << " fb="       << (int) a.feedbackOp + 1
+                      << " src="      << a.feedbackSource() + 1 << "\n";
         }
     }
 }

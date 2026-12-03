@@ -42,7 +42,7 @@ cmake --build build --target RdhRender --parallel
     [--note N] [--secs S] [--sr SR] [--vel V] [--poly P] [--bench] \
     [--preload <preset>] [--midload <preset>] [--dump-params] [--state-check] \
     [--raw-f32 <path>] [--notes N --stagger S [--hold H]] [--event <frac> <id> <value>] [--dump-voices]
-./build/RdhRender_artefacts/Release/RdhRender --dump-dx7      # DX7 アルゴリズム表を出力
+./build/RdhRender_artefacts/Release/RdhRender --dump-dx7      # DX7 アルゴリズム表（接続・キャリア・フィードバックの入口と出口）を出力
 ./build/RdhRender_artefacts/Release/RdhRender --list-params   # 全パラメーターの ID・既定値・バージョンヒント
 ```
 
@@ -68,7 +68,7 @@ cmake --build build --target RdhRender --parallel
     test_presets/test-4op-algo0-chain.rdhs /dev/null --secs 5 --poly 8 --bench
 ```
 
-`test_presets/` に検証用プリセット（FM 4 アルゴリズム・フィードバック・DX7 集合・White/Pink/Brown）があります。
+`test_presets/` に検証用プリセット（FM 4 アルゴリズム・フィードバック・DX7 集合（ループのアルゴリズム 4・6 を含む）・White/Pink/Brown）があります。
 
 DX7 アルゴリズム集合の検証（32 アルゴリズム・標準ライブラリのみ・20〜30 秒）:
 

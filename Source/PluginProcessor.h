@@ -4,10 +4,10 @@
     Rd-H Synth v2.0 – 16-voice polyphonic synthesizer.
     FM Section (2-OP) + White Noise + AI MATCH + real-time spectrum.
 
-    Fixes applied:
-      C-3: voiceCache holds raw RdhSynthVoice* to eliminate dynamic_cast in
-           the audio thread's processBlock loop.
-      Q-2: volumeSmoothed (LinearSmoothedValue) prevents click on volume automation.
+    Notes:
+      - voiceCache holds raw RdhSynthVoice* so the audio thread's processBlock
+        loop needs no dynamic_cast.
+      - volumeSmoothed (LinearSmoothedValue) prevents clicks on volume automation.
   ==============================================================================
 */
 
@@ -91,7 +91,7 @@ public:
     std::atomic<float> cpuUsagePercent { 0.0f };
 
     //==========================================================================
-    // Preset version tagging (for v1.x migration — REQ-COMPAT-001/002)
+    // Preset version tagging (for v1.x migration)
     static constexpr const char* PRESET_VERSION_KEY   = "rdh_version";
     static constexpr const char* PRESET_VERSION_VALUE = "2.0";
 
@@ -132,6 +132,9 @@ private:
         // [op][field]: eg_level1, eg_time2, eg_level2, eg_level4 (DX7 set only).
         std::atomic<float>* fmOpEg[rdh::synth::FMEngine::MAX_OPERATORS][4] = {};
 
+        // [op]: fm_op{n}_feedback, the operator's own feedback (DX7 set only).
+        std::atomic<float>* fmOpFb[rdh::synth::FMEngine::MAX_OPERATORS] = {};
+
         // Modulation system: [lfo][rate,depth,wave,phase,sync,retrig],
         // [slot][source,dest,amount,curve,enable].
         std::atomic<float>* lfoP[2][6]     = {};
@@ -166,7 +169,7 @@ private:
 
     juce::Synthesiser synth;
 
-    // C-3: raw pointer cache — built once in constructor, avoids dynamic_cast
+    // Raw pointer cache — built once in the constructor, avoids dynamic_cast
     // on the audio thread.
     std::vector<RdhSynthVoice*> voiceCache;
 
@@ -175,7 +178,7 @@ private:
     float  cachedCutoff        = 20000.0f;
     float  cachedResonance     = 0.707f;
 
-    // Q-2: smoothed master volume — prevents clicks on automation step changes.
+    // Smoothed master volume — prevents clicks on automation step changes.
     juce::LinearSmoothedValue<float> volumeSmoothed { 0.7f };
 
     void pushSamplesToSpectrumFifo (const float* data, int numSamples) noexcept;

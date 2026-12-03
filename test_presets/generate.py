@@ -58,11 +58,14 @@ for _n in range(1, 7):
         f"fm_op{_n}_eg_level2": 1.0, f"fm_op{_n}_eg_level4": 0.0,
     })
 
+for _n in range(1, 7):
+    DEFAULTS[f"fm_op{_n}_feedback"] = 0.0
+
 # Every APVTS parameter is written: JUCE's replaceState keeps the current value
 # of any ID missing from the file, so a partial preset would inherit values from
 # whatever was loaded before it. `RdhRender --list-params` prints the plugin's
 # own list; verify_params.py compares the two.
-EXPECTED_PARAM_COUNT = 204
+EXPECTED_PARAM_COUNT = 210
 assert len(DEFAULTS) == EXPECTED_PARAM_COUNT, f"DEFAULTS has {len(DEFAULTS)} IDs, expected {EXPECTED_PARAM_COUNT}"
 
 # 全テスト共通: OSC を減衰させ、明るいフィルター
@@ -106,6 +109,11 @@ DX7_PRESETS = {
                                  **fm_ops([0.7, 0.5, 0.6, 0.4, 0.5, 0.6], [1, 1, 2, 2.01, 3, 7])},
     "test-dx7-algo16-1carrier": {**FM_BASE, "fm_algorithm": 15, **fm_ops([0.8, 0.4, 0.4, 0.3, 0.3, 0.3], [1, 1, 2, 3, 4, 1])},
     "test-dx7-algo32-additive": {**FM_BASE, "fm_algorithm": 31, **fm_ops([0.7, 0.5, 0.4, 0.3, 0.25, 0.2], [1, 2, 3, 4, 5, 6])},
+    # Algorithms 4 and 6: the feedback loops across operators (OP4 / OP5 back into OP6).
+    "test-dx7-algo4-loop":      {**FM_BASE, "fm_algorithm": 3,  "fm_feedback": 0.5,
+                                 **fm_ops([0.7, 0.5, 0.5, 0.6, 0.5, 0.4], [1, 2, 1, 1.5, 3, 2])},
+    "test-dx7-algo6-loop":      {**FM_BASE, "fm_algorithm": 5,  "fm_feedback": 0.6,
+                                 **fm_ops([0.6, 0.5, 0.6, 0.4, 0.6, 0.5], [1, 1, 2, 3, 1, 2])},
 }
 
 def fmt(v):

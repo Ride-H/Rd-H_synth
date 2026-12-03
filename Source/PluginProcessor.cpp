@@ -3,12 +3,12 @@
     PluginProcessor.cpp
     Rd-H Synth v2.0
 
-    Fixes applied:
-      C-3: voiceCache built in constructor — processBlock uses raw ptr loop,
-           no dynamic_cast on the audio thread.
-      Q-2: volumeSmoothed reset in prepareToPlay; applyGain replaced with
-           LinearSmoothedValue to prevent automation clicks.
-      Spectrum FIFO push batched (was sample-by-sample).
+    Notes:
+      - voiceCache is built in the constructor: processBlock uses a raw pointer
+        loop, no dynamic_cast on the audio thread.
+      - volumeSmoothed is reset in prepareToPlay; a LinearSmoothedValue instead
+        of applyGain prevents automation clicks.
+      - Spectrum FIFO pushes are batched (not sample by sample).
   ==============================================================================
 */
 
@@ -34,7 +34,7 @@ RdhSynthAudioProcessor::RdhSynthAudioProcessor()
     {
         auto* v = new RdhSynthVoice();
         synth.addVoice (v);
-        voiceCache.push_back (v); // C-3: cache raw pointer; synth owns lifetime
+        voiceCache.push_back (v); // cache the raw pointer; the synth owns its lifetime
     }
 
     resolveParamPtrs(); // one-time string-ID resolution (never on audio thread)
@@ -121,6 +121,8 @@ void RdhSynthAudioProcessor::resolveParamPtrs()
     for (int o = 0; o < rdh::synth::FMEngine::MAX_OPERATORS; ++o)
         for (int f = 0; f < 4; ++f)
             pp.fmOpEg[o][f] = p ("fm_op" + juce::String (o + 1) + "_eg_" + egFields[f]);
+    for (int o = 0; o < rdh::synth::FMEngine::MAX_OPERATORS; ++o)
+        pp.fmOpFb[o] = p ("fm_op" + juce::String (o + 1) + "_feedback");
 
     pp.noiseEnable     = p ("noise_enable");
     pp.noiseType       = p ("noise_type");
@@ -489,6 +491,15 @@ RdhSynthAudioProcessor::createParameterLayout()
         layout.add (std::make_unique<juce::AudioParameterFloat> (pid (id + "level4"), lbl + "Level 4", unitRange, 0.0f));
     }
 
+    // ======== FM operator self-feedback for the DX7 set (numeric IDs 1110–1115) ========
+    // Each operator's own feedback, added to the algorithm's feedback
+    // (fm_feedback). Same range as fm_feedback: the two must map a value to the
+    // same float. Ignored by the original set.
+    for (int o = 1; o <= 6; ++o)
+        layout.add (std::make_unique<juce::AudioParameterFloat> (
+            pid ("fm_op" + juce::String (o) + "_feedback"), "OP" + juce::String (o) + " Feedback",
+            juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.0f));
+
     return layout;
 }
 
@@ -501,14 +512,14 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int /*samplesPerB
     for (auto& l : lfo)   // sample-rate change: phase-increment conversion
         l.prepare (sampleRate);
 
-    // Q-2: reset smoother; 5 ms ramp avoids volume-automation clicks.
+    // Reset the smoother; a 5 ms ramp avoids volume-automation clicks.
     volumeSmoothed.reset (sampleRate, 0.005);
     volumeSmoothed.setCurrentAndTargetValue (
         *apvts.getRawParameterValue ("volume"));
 
     const auto coeffs = juce::IIRCoefficients::makeLowPass (
                             sampleRate, cachedCutoff, cachedResonance);
-    for (auto* v : voiceCache) // C-3: no dynamic_cast
+    for (auto* v : voiceCache) // no dynamic_cast
         v->setFilterCoefficients (coeffs);
 }
 
@@ -602,6 +613,7 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     // DX7 set only: the four extra envelope values per operator.
     rdh::synth::FMEngine::OperatorEgExtras egx[numOps];
+    float opFb[numOps] = {};
     if (fmSet == rdh::synth::FMEngine::AlgoSet::Dx7V21)
         for (int o = 0; o < numOps; ++o)
         {
@@ -609,6 +621,7 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             egx[o].time2  = *pp.fmOpEg[o][1];
             egx[o].level2 = *pp.fmOpEg[o][2];
             egx[o].level4 = *pp.fmOpEg[o][3];
+            opFb[o]       = *pp.fmOpFb[o];
         }
     for (int o = 0; o < numOps; ++o)
     {
@@ -705,7 +718,7 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         const auto mod = modMatrix.evaluate (src);
         cutoffEff   = cutoff * std::exp2f (mod.cutoffOct);
         resoEff     = juce::jlimit (0.1f, 10.0f, resonance + mod.resoAdd);
-        volumeEff   = juce::jlimit (0.0f, 1.0f, volume * mod.volScale); // R-1: saturates at 1.0
+        volumeEff   = juce::jlimit (0.0f, 1.0f, volume * mod.volScale); // saturates at 1.0
         pitchFactor = std::exp2f (mod.pitchSemis / 12.0f);
         for (int o = 0; o < 4; ++o)
         {
@@ -738,7 +751,7 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                               (double) juce::jlimit (0.1f, 10.0f, resonance));
     }
 
-    // Apply all params to voices — C-3: raw pointer loop, no dynamic_cast.
+    // Apply all params to voices — raw pointer loop, no dynamic_cast.
     for (auto* v : voiceCache)
     {
         v->setOscillators    (waveType, waveType2, osc2On, waveType3, osc3On);
@@ -768,7 +781,10 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
             v->setFMOperatorParams (o, opp[o]);
         if (fmSet == rdh::synth::FMEngine::AlgoSet::Dx7V21)
             for (int o = 0; o < numOps; ++o)
-                v->setFMOperatorEg (o, egx[o]);
+            {
+                v->setFMOperatorEg       (o, egx[o]);
+                v->setFMOperatorFeedback (o, opFb[o]);
+            }
 
         v->setNoiseEnabled    (noiseEnable);
         v->setNoiseType       (noiseType);
@@ -781,7 +797,7 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
 
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
 
-    // Q-2: smoothed gain ramp instead of instantaneous applyGain.
+    // Smoothed gain ramp instead of an instantaneous applyGain.
     volumeSmoothed.setTargetValue (volumeEff); // == volume when matrix off
     volumeSmoothed.applyGain (buffer, buffer.getNumSamples());
 
@@ -869,7 +885,7 @@ void RdhSynthAudioProcessor::setStateInformation (const void* data, int sizeInBy
 
     if (!hasVersionTag)
     {
-        // REQ-COMPAT-002: disable FM and Noise for v1.x presets
+        // Disable FM and Noise for v1.x presets
         auto forceDisable = [this] (const juce::String& id)
         {
             if (auto* p = apvts.getParameter (id))

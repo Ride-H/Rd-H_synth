@@ -5,11 +5,12 @@
       3× Oscillator (OSC 1-3) + 2-OP FM Engine + White Noise Generator
       + OSCEnv(ADSR) + IIR filter + Unison + Pitch Envelope
 
-    Fixes applied:
-      B-1: FM output is no longer multiplied by OSC gainScale (HC-4 compliance).
-      C-1: std::pow in render loop eliminated — unison detune multipliers are
-           cached; pitch env uses std::exp2f + early-exit when amount==0.
-      D-2: MAX_UNISON_VOICES / NUM_OSCS moved into class scope.
+    Notes:
+      - FM output is not multiplied by the OSC gain scale: the FM section is
+        independent of the oscillators.
+      - No std::pow in the render loop: unison detune multipliers are cached;
+        the pitch envelope uses std::exp2f and exits early when its amount is 0.
+      - MAX_UNISON_VOICES / NUM_OSCS live in class scope.
   ==============================================================================
 */
 
@@ -107,7 +108,7 @@ public:
                           int startSample, int numSamples) override
     {
         // Voice stays alive while ANY envelope (OSC / FM ops / Noise) is active,
-        // so long FM/Noise releases are not cut off (D-1 multi-EG lifecycle).
+        // so long FM/Noise releases are not cut off (every envelope keeps the voice alive).
         if (! anyEnvelopeActive()) { clearCurrentNote(); return; }
 
         const double sr    = getSampleRate();
@@ -122,14 +123,14 @@ public:
             if (oscEnabled[o]) ++activeOscs;
 
         // gainScale normalises OSC mix; 0 if no OSC active.
-        // FM output is intentionally NOT multiplied by this (HC-4: FM is independent).
+        // FM output is intentionally NOT multiplied by this (FM is independent of the oscillators).
         const float gainScale = (activeOscs > 0)
                                 ? 0.18f / static_cast<float> (numUnison * activeOscs)
                                 : 0.0f;
 
         for (int i = 0; i < numSamples; ++i)
         {
-            // --- Pitch envelope (C-1: exp2f + early-exit when amount == 0) ---
+            // --- Pitch envelope (exp2f + early exit when amount == 0) ---
             const float pitchEnvSamp = pitchEnvelope.getNextSample();
             double modFreq = baseF;
             if (pitchEnvAmountSemitones != 0.0f)
@@ -140,7 +141,7 @@ public:
             float oscSum = 0.0f;
             for (int u = 0; u < numUnison; ++u)
             {
-                const double freq = modFreq * uniDetuneMultiplier[u]; // C-1 fix
+                const double freq = modFreq * uniDetuneMultiplier[u]; // cached multiplier, no std::pow
 
                 for (int o = 0; o < NUM_OSCS; ++o)
                 {
@@ -154,7 +155,7 @@ public:
             // --- OSC gain envelope ---
             const float envVal = oscEnv.getNextSample();
 
-            // --- FM (B-1: NOT multiplied by gainScale or oscEnv; has own EG) ---
+            // --- FM (NOT multiplied by gainScale or oscEnv; has its own EG) ---
             const float fmSamp = fmEngine.processSample();
 
             // --- Noise ---
@@ -164,7 +165,7 @@ public:
 
             // --- Signal path ---
             // OSC × oscEnv(gain) → Mixer → Filter
-            // FM: independent EG, no oscEnv scaling  ← B-1
+            // FM: independent EG, no oscEnv scaling
             // Noise filterSend: own EG inside NoiseGen, no oscEnv scaling
             const float toFilter = oscSum * gainScale * envVal * currentVelocity
                                    + fmSamp
@@ -274,6 +275,7 @@ public:
     {
         fmEngine.setOperatorEg (idx, x);
     }
+    void setFMOperatorFeedback (int idx, float amount) { fmEngine.setOperatorFeedback (idx, amount); }
     void setFMOperatorParams (int idx, const rdh::synth::OperatorParams& p)
     {
         fmEngine.setOperatorParams (idx, p);
@@ -314,7 +316,7 @@ private:
     }
 
     //==========================================================================
-    // C-1: Rebuild cached per-unison detune multipliers (called only on param change).
+    // Rebuild the cached per-unison detune multipliers (called only on parameter change).
     void rebuildDetuneMultipliers()
     {
         for (int u = 0; u < numUnison; ++u)
@@ -341,7 +343,7 @@ private:
 
     //==========================================================================
     double phase[MAX_UNISON_VOICES][NUM_OSCS] = {};
-    double uniDetuneMultiplier[MAX_UNISON_VOICES] = { 1.0, 1.0, 1.0, 1.0 }; // C-1
+    double uniDetuneMultiplier[MAX_UNISON_VOICES] = { 1.0, 1.0, 1.0, 1.0 };
     double baseFreqHz              = 440.0;
     float  currentVelocity         = 1.0f;
     int    waveTypes[NUM_OSCS]     = { 1, 1, 2 };

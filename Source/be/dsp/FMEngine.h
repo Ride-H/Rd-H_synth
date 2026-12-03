@@ -10,7 +10,7 @@
                a four-time / four-level envelope per operator (RateLevelEG.h)
                instead of the ADSR.
     Anti-aliasing: 4× oversampling at ≤48 kHz, 2× at ≤96 kHz, 1× above.
-    Namespace: rdh::synth (REQ-COMPAT-019).
+    Namespace: rdh::synth.
     
   ==============================================================================
 */
@@ -153,6 +153,11 @@ class FMEngine
 public:
     static constexpr int MAX_OPERATORS = 6;
     static constexpr int FB_OP         = 3;   // original set: OP4 carries the single feedback loop
+    // A feedback loop across operators (DX7 algorithms 4 and 6) returns a
+    // quarter of the amount a self-feedback would; at full scale most of the
+    // range turns noisy. Only applied to the algorithm's feedback, never to an
+    // operator's own feedback.
+    static constexpr float LOOP_FEEDBACK_SCALE = 0.25f;
 
     // Which algorithm table fm_algorithm indexes. LegacyV20 is the default and
     // is what every preset without the DX7 schema uses.
@@ -293,6 +298,14 @@ public:
         }
     }
 
+    // DX7 set only (block-rate): the operator's own feedback, added to the
+    // algorithm's feedback. A non-finite value (e.g. "nan" in a preset) is 0.
+    void setOperatorFeedback (int idx, float amount) noexcept
+    {
+        if (idx < 0 || idx >= MAX_OPERATORS) return;
+        selfFb[(size_t) idx] = std::isfinite (amount) ? juce::jlimit (0.0f, 1.0f, amount) : 0.0f;
+    }
+
     // Block-rate pitch & per-OP ratio modulation.
     // Scales each active operator's phase increment around the noteOn-captured
     // baseInc (kept in OperatorCold — hot layout unchanged, zero
@@ -359,7 +372,7 @@ public:
 
     // Select an algorithm from the current set. Builds the connection matrix /
     // carrier flags / process order / feedback operator; no per-sample
-    // topological work (REQ-FM-011).
+    // topological work.
     void setAlgorithm (int id) noexcept
     {
         latestAlgorithm = id;
@@ -379,6 +392,7 @@ private:
         }
 
         feedbackOp    = FB_OP;
+        feedbackSrc   = FB_OP;
         activeOpCount = 4;
         // process order: modulators (OP4..) before carriers — valid for all below
         processOrder[0] = 3; processOrder[1] = 2; processOrder[2] = 1; processOrder[3] = 0;
@@ -451,8 +465,12 @@ public:
     }
 
 private:
-    // The DX7-set path (and set-switch fades): same matrix, order and
-    // feedback as processSample(); the envelope source follows egMode.
+    // The DX7-set path (and set-switch fades): same matrix and order as
+    // processSample(); the envelope source follows egMode. Feedback adds, on
+    // top of the original set's term: a loop (the algorithm's feedback taken
+    // from another operator, scaled by LOOP_FEEDBACK_SCALE) and each operator's
+    // own feedback, both only possible in the DX7 set. With the operator
+    // feedback at 0 and no loop, the arithmetic is the original one.
     float processSampleSlow() noexcept
     {
         ++slowSamples;
@@ -467,7 +485,13 @@ private:
                 for (int m = 0; m < activeOpCount; ++m)
                     if (algorithm[(size_t) m][(size_t) op]) modInput += out[(size_t) m];
 
-                const float fb = (op == feedbackOp) ? feedbackAmount * ops[(size_t) op].prevAvg() : 0.0f;
+                float fb = 0.0f;
+                if (op == feedbackOp)
+                    fb = (feedbackSrc == feedbackOp)
+                       ? feedbackAmount * ops[(size_t) op].prevAvg()
+                       : (feedbackAmount * LOOP_FEEDBACK_SCALE) * ops[(size_t) feedbackSrc].prevAvg();
+                if (egMode == EgMode::RateLevel && ! juce::exactlyEqual (selfFb[(size_t) op], 0.0f))
+                    fb += selfFb[(size_t) op] * ops[(size_t) op].prevAvg();
                 out[(size_t) op] = (egMode == EgMode::RateLevel)
                                  ? ops[(size_t) op].processWithEnv (modInput + fb, rlEg[(size_t) op].getNextSample())
                                  : ops[(size_t) op].process (modInput + fb);
@@ -557,6 +581,7 @@ private:
         activeOpCount = MAX_OPERATORS;
         orderCount    = MAX_OPERATORS;
         feedbackOp    = a.feedbackOp;
+        feedbackSrc   = a.feedbackSource();
         for (int op = 0; op < MAX_OPERATORS; ++op)
         {
             processOrder[op]       = MAX_OPERATORS - 1 - op;
@@ -569,6 +594,7 @@ private:
     void initPhase1Default() noexcept
     {
         clearTopology();
+        feedbackSrc   = FB_OP;
         activeOpCount = 2;
         algorithm[1][0] = true;       // OP2 → OP1
         isCarrier[0]    = true;       // OP1 carrier
@@ -613,6 +639,10 @@ private:
     int         latestAlgorithm = 0;
     float       fadeGain        = 1.0f;
     float       fadeStep        = 1.0f / (RateLevelEG::kGlideSeconds * 44100.0f);
+
+    // Multiple feedback (DX7 set). Kept after every member above.
+    int feedbackSrc = FB_OP;                     // operator whose output the algorithm's feedback returns
+    std::array<float, MAX_OPERATORS> selfFb {};  // each operator's own feedback amount
 
     static std::array<RateLevelEG::Params, MAX_OPERATORS> makeUnsetParams() noexcept
     {
