@@ -205,4 +205,10 @@
   <PARAM id="fm_op6_eg_time2" value="0.001"/>
   <PARAM id="fm_op6_eg_level2" value="1.0"/>
   <PARAM id="fm_op6_eg_level4" value="0.0"/>
+  <PARAM id="fm_op1_feedback" value="0.0"/>
+  <PARAM id="fm_op2_feedback" value="0.0"/>
+  <PARAM id="fm_op3_feedback" value="0.0"/>
+  <PARAM id="fm_op4_feedback" value="0.0"/>
+  <PARAM id="fm_op5_feedback" value="0.0"/>
+  <PARAM id="fm_op6_feedback" value="0.0"/>
 </Parameters>
