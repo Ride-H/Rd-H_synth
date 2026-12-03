@@ -27,13 +27,37 @@
     --dump-dx7         : print the compiled DX7 algorithm table, one line per
                          algorithm, and exit (no preset needed). Lets a script
                          compare the table with an independent reference.
+    --list-params      : print "DEFAULT <id>=<value> hint=<n>" for every parameter
+                         of a fresh processor (n = AU version hint) and exit.
+    --raw-f32 <path>   : also write the output as interleaved little-endian
+                         float32 (stereo) — exact samples for hashing, without
+                         24-bit quantisation.
+    --notes N --stagger S [--hold H]
+                       : instead of the chord, play N notes (note + 3i, clamped
+                         to 0..127), note i starting at i*S seconds. Each note
+                         is released H seconds after it starts, or at 60% of
+                         the duration without --hold. More than 16 held notes
+                         make the synthesiser steal voices.
+    --state-check      : after loading, save the state, restore it into a fresh
+                         processor and compare every parameter and the schema
+                         property; prints the saved size and exits (3 = mismatch).
+    --dump-voices      : after rendering, print one line per voice: whether a
+                         note is assigned, whether any envelope still rings,
+                         and every FM operator's ADSR / 4-time-4-level state.
+    --event <frac> <id> <value>   (repeatable)
+                       : at the start of the block containing sample
+                         floor(frac * length), set one parameter (real value)
+                         or the state property fmAlgoSchema ("-" removes it).
+                         Nothing else is reloaded. Resolution is one block.
   ==============================================================================
 */
 
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
+#include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <vector>
 
 namespace
 {
@@ -123,6 +147,52 @@ namespace
     }
 }
 
+namespace
+{
+    struct NoteEvent { int sample; bool on; int note; };
+
+    struct ParamEvent
+    {
+        int          sample;
+        juce::String id;
+        juce::String value;
+    };
+
+    // Applies one --event. Parameters take a real (denormalised) value, the
+    // schema property a string; "-" removes the property.
+    bool applyEvent (RdhSynthAudioProcessor& proc, const ParamEvent& e)
+    {
+        if (e.id == RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY)
+        {
+            if (e.value == "-")
+                proc.apvts.state.removeProperty (RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY, nullptr);
+            else
+                proc.apvts.state.setProperty (RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY, e.value, nullptr);
+            return true;
+        }
+        if (auto* p = proc.apvts.getParameter (e.id))
+        {
+            p->setValueNotifyingHost (p->convertTo0to1 (e.value.getFloatValue()));
+            return true;
+        }
+        std::cerr << "--event: unknown parameter " << e.id << "\n";
+        return false;
+    }
+
+    bool writeRawFloat32 (const juce::AudioBuffer<float>& buf, const juce::File& file)
+    {
+        file.deleteFile();
+        std::unique_ptr<juce::FileOutputStream> s (file.createOutputStream());
+        if (s == nullptr) return false;
+        for (int i = 0; i < buf.getNumSamples(); ++i)
+            for (int ch = 0; ch < buf.getNumChannels(); ++ch)
+                if (! s->writeFloat (buf.getSample (ch, i)))   // little-endian
+                    return false;
+        s->flush();
+        return true;
+    }
+}
+
 int main (int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI juceInit; // message manager for AudioProcessor
@@ -131,6 +201,16 @@ int main (int argc, char* argv[])
     if (args.containsOption ("--dump-dx7"))
     {
         dumpDx7Table();
+        return 0;
+    }
+    if (args.containsOption ("--list-params"))
+    {
+        RdhSynthAudioProcessor fresh;
+        for (auto* p : fresh.getParameters())
+            if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))
+                std::cout << "DEFAULT " << rp->getParameterID() << "="
+                          << juce::String (rp->convertFrom0to1 (rp->getDefaultValue()), 9)
+                          << " hint=" << rp->getVersionHint() << "\n";
         return 0;
     }
     if (args.size() < 2)
@@ -193,6 +273,35 @@ int main (int argc, char* argv[])
         return 0;
     }
 
+    // --state-check: save the loaded state, restore it into a fresh processor,
+    // and compare every parameter and the schema property exactly.
+    if (args.containsOption ("--state-check"))
+    {
+        juce::MemoryBlock saved;
+        proc.getStateInformation (saved);
+        RdhSynthAudioProcessor reopened;
+        reopened.setStateInformation (saved.getData(), (int) saved.getSize());
+
+        int mismatches = 0, count = 0;
+        for (auto* p : proc.getParameters())
+            if (auto* rp = dynamic_cast<juce::RangedAudioParameter*> (p))
+            {
+                ++count;
+                auto* other = reopened.apvts.getParameter (rp->getParameterID());
+                if (other == nullptr || ! juce::exactlyEqual (other->getValue(), rp->getValue()))
+                {
+                    ++mismatches;
+                    std::cout << "MISMATCH " << rp->getParameterID() << "\n";
+                }
+            }
+        const auto schemaA = proc.apvts.state.getProperty (RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY, "(absent)").toString();
+        const auto schemaB = reopened.apvts.state.getProperty (RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY, "(absent)").toString();
+        if (schemaA != schemaB) ++mismatches;
+        std::cout << "STATE size=" << (int) saved.getSize() << " params=" << count
+                  << " mismatches=" << mismatches << " schema=" << schemaB << "\n";
+        return mismatches == 0 ? 0 : 3;
+    }
+
     const int totalSamples   = (int) (secs * sr);
     const int noteOffSample  = (int) (totalSamples * 0.6);
 
@@ -202,6 +311,58 @@ int main (int argc, char* argv[])
     // Chord of `poly` distinct notes (spread by 3 semitones), all noteOn at
     // sample 0, all noteOff at 60% — exercises polyphony for the CPU benchmark.
     auto chordNote = [note] (int i) { return juce::jlimit (0, 127, note + i * 3); };
+
+    // --notes: staggered notes replace the chord.
+    std::vector<NoteEvent> noteEvents;
+    const bool staggered = args.containsOption ("--notes");
+    if (staggered)
+    {
+        const int    count   = juce::jlimit (1, 128, getIntArg (args, "--notes", 1));
+        const double stagger = juce::jmax (0.0, getDoubleArg (args, "--stagger", 0.0));
+        const bool   hasHold = args.containsOption ("--hold");
+        const double hold    = getDoubleArg (args, "--hold", 0.0);
+        for (int i = 0; i < count; ++i)
+        {
+            const int on  = (int) std::llround (i * stagger * sr);
+            const int off = hasHold ? on + (int) std::llround (hold * sr) : noteOffSample;
+            if (on >= off || on >= totalSamples)
+            {
+                std::cerr << "--notes: note " << i << " would start at or after its release\n";
+                return 1;
+            }
+            noteEvents.push_back ({ on,  true,  chordNote (i) });
+            noteEvents.push_back ({ off, false, chordNote (i) });
+        }
+        std::stable_sort (noteEvents.begin(), noteEvents.end(),
+                          [] (const NoteEvent& a, const NoteEvent& b) { return a.sample < b.sample; });
+    }
+
+    // --event: parameter / schema changes at block starts, in time order.
+    std::vector<ParamEvent> paramEvents;
+    for (int i = 0; i < args.size(); ++i)
+        if (args[i] == "--event")
+        {
+            if (i + 3 >= args.size()) { std::cerr << "--event needs <frac> <id> <value>\n"; return 1; }
+            const auto   fracText = args[i + 1].text.trim();
+            const double frac     = fracText.getDoubleValue();
+            if (fracText.isEmpty() || ! fracText.containsOnly ("0123456789.") || frac < 0.0 || frac >= 1.0)
+            {
+                std::cerr << "--event: position must be a number in [0, 1), got \"" << fracText << "\"\n";
+                return 1;
+            }
+            if (proc.apvts.getParameter (args[i + 2].text) == nullptr
+                && args[i + 2].text != RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY)
+            {
+                std::cerr << "--event: unknown parameter " << args[i + 2].text << "\n";
+                return 1;
+            }
+            paramEvents.push_back ({ (int) std::floor (frac * totalSamples),
+                                     args[i + 2].text, args[i + 3].text });
+            i += 3;
+        }
+    std::stable_sort (paramEvents.begin(), paramEvents.end(),
+                      [] (const ParamEvent& a, const ParamEvent& b) { return a.sample < b.sample; });
+    size_t nextParamEvent = 0;
 
     // --midload: swap presets between blocks, as a host or the preset dialog would.
     juce::File midFile;
@@ -233,22 +394,37 @@ int main (int argc, char* argv[])
             }
         }
 
+        while (nextParamEvent < paramEvents.size() && paramEvents[nextParamEvent].sample < pos + n)
+            if (! applyEvent (proc, paramEvents[nextParamEvent++]))
+                return 1;
+
         juce::AudioBuffer<float> buf (2, n);
         buf.clear();
 
         juce::MidiBuffer midi;
-        if (! noteOnSent)
+        if (staggered)
         {
-            for (int i = 0; i < poly; ++i)
-                midi.addEvent (juce::MidiMessage::noteOn (1, chordNote (i), (juce::uint8) vel), 0);
-            noteOnSent = true;
+            for (const auto& e : noteEvents)
+                if (e.sample >= pos && e.sample < pos + n)
+                    midi.addEvent (e.on ? juce::MidiMessage::noteOn  (1, e.note, (juce::uint8) vel)
+                                        : juce::MidiMessage::noteOff (1, e.note),
+                                   e.sample - pos);
         }
-        if (! noteOffSent && pos + n > noteOffSample)
+        else
         {
-            const int off = juce::jlimit (0, n - 1, noteOffSample - pos);
-            for (int i = 0; i < poly; ++i)
-                midi.addEvent (juce::MidiMessage::noteOff (1, chordNote (i)), off);
-            noteOffSent = true;
+            if (! noteOnSent)
+            {
+                for (int i = 0; i < poly; ++i)
+                    midi.addEvent (juce::MidiMessage::noteOn (1, chordNote (i), (juce::uint8) vel), 0);
+                noteOnSent = true;
+            }
+            if (! noteOffSent && pos + n > noteOffSample)
+            {
+                const int off = juce::jlimit (0, n - 1, noteOffSample - pos);
+                for (int i = 0; i < poly; ++i)
+                    midi.addEvent (juce::MidiMessage::noteOff (1, chordNote (i)), off);
+                noteOffSent = true;
+            }
         }
 
         proc.processBlock (buf, midi);
@@ -273,6 +449,17 @@ int main (int argc, char* argv[])
                 return 2;
             }
     }
+
+    if (args.containsOption ("--dump-voices"))
+        for (const auto& line : proc.describeVoices())
+            std::cout << line << "\n";
+
+    if (const int i = args.indexOfOption ("--raw-f32"); i >= 0 && i + 1 < args.size())
+        if (! writeRawFloat32 (out, args[i + 1].resolveAsFile()))
+        {
+            std::cerr << "Cannot write --raw-f32 output\n";
+            return 1;
+        }
 
     if (bench)
     {

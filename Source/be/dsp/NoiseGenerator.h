@@ -118,7 +118,7 @@ private:
     }
 
     // White → selected colour. Pink = Paul Kellet 7-section IIR
-    // (INV-1: Kellet chosen, within REQ-NOISE-010 8 FLOPS). Brown = leaky integrator.
+    // (chosen to stay within the 8 FLOPS/sample noise budget). Brown = leaky integrator.
     float generateColored() noexcept
     {
         const float w = nextWhite();
@@ -147,7 +147,7 @@ private:
         }
     }
 
-    // R-2 / REQ-NOISE-011: recompute SR-dependent coefficients on prepare only.
+    // Recompute sample-rate-dependent coefficients on prepare only.
     // Kellet poles are time-constant based; preserve each section's DC gain by
     // rescaling input coefficients: c_sr = c44 · (1−p_sr)/(1−p44).
     void computeColorCoeffs (double sr) noexcept

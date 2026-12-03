@@ -2,6 +2,7 @@
 """
 音出し確認用テストプリセット (.rdhs) 生成。
 形式: APVTS ValueTree XML, root=<Parameters rdh_version="2.0">, 子=<PARAM id value/>。
+全パラメーターを書き出す(欠けた ID は読み込み時に前の値が残るため)。
 新パラメーターは GUI 未接続のため、ここで値を仕込んで Standalone でロードして鳴らす。
 
 分離のコツ: amp(OSC) を sustain=0/decay 短で減衰させ、FM/Noise の独立 EG を
@@ -31,7 +32,38 @@ DEFAULTS = {
     "fm_op4_decay": 0.3, "fm_op4_sustain": 0.5, "fm_op4_release": 0.4, "fm_op4_vel_sens": 0.5, "fm_op4_key_scale": 0.0,
     "noise_enable": 0, "noise_type": 0, "noise_level": 0.5, "noise_filter_send": 1.0, "noise_direct_out": 0.0,
     "noise_eg_attack": 0.001, "noise_eg_decay": 0.1, "noise_eg_sustain": 0.0, "noise_eg_release": 0.2,
+    "filter_env_attack": 0.005, "filter_env_decay": 0.2, "filter_env_sustain": 0.6,
+    "filter_env_release": 0.3, "filter_env_amount": 0.0,
 }
+for _n in (5, 6):
+    DEFAULTS.update({
+        f"fm_op{_n}_ratio": 1.0, f"fm_op{_n}_detune": 0.0, f"fm_op{_n}_level": 0.0, f"fm_op{_n}_attack": 0.001,
+        f"fm_op{_n}_decay": 0.2, f"fm_op{_n}_sustain": 0.7, f"fm_op{_n}_release": 0.3,
+        f"fm_op{_n}_vel_sens": 0.5, f"fm_op{_n}_key_scale": 0.0,
+    })
+for _n in (1, 2):
+    DEFAULTS.update({
+        f"lfo{_n}_rate": 1.0, f"lfo{_n}_depth": 1.0, f"lfo{_n}_wave": 0, f"lfo{_n}_phase": 0.0,
+        f"lfo{_n}_sync": 0, f"lfo{_n}_retrig": 0,
+    })
+for _s in range(16):
+    DEFAULTS.update({
+        f"mod_slot{_s}_source": 0, f"mod_slot{_s}_dest": 0, f"mod_slot{_s}_amount": 0.0,
+        f"mod_slot{_s}_curve": 0, f"mod_slot{_s}_enable": 0,
+    })
+
+for _n in range(1, 7):
+    DEFAULTS.update({
+        f"fm_op{_n}_eg_level1": 1.0, f"fm_op{_n}_eg_time2": 0.001,
+        f"fm_op{_n}_eg_level2": 1.0, f"fm_op{_n}_eg_level4": 0.0,
+    })
+
+# Every APVTS parameter is written: JUCE's replaceState keeps the current value
+# of any ID missing from the file, so a partial preset would inherit values from
+# whatever was loaded before it. `RdhRender --list-params` prints the plugin's
+# own list; verify_params.py compares the two.
+EXPECTED_PARAM_COUNT = 204
+assert len(DEFAULTS) == EXPECTED_PARAM_COUNT, f"DEFAULTS has {len(DEFAULTS)} IDs, expected {EXPECTED_PARAM_COUNT}"
 
 # 全テスト共通: OSC を減衰させ、明るいフィルター
 TEST_BASE = {

@@ -32,8 +32,8 @@ RdhSynthAudioProcessorEditor::RdhSynthAudioProcessorEditor (RdhSynthAudioProcess
     topBar.onModeChanged = [this] (ViewMode m) { onModeChanged (m); };
 
     // Clicking the preset name opens the .rdhs load dialog,
-    // and the TopBar name refreshes once a file is loaded. This is the minimal
-    // bring-forward of the Sprint 3 preset browser, used for Sprint 1 audition.
+    // and the TopBar name refreshes once a file is loaded. This is a minimal
+    // stand-in until the full preset browser exists.
     topBar.onPresetNameClicked = [this] { presetManager.loadPresetDialog(); };
     presetManager.onPresetLoaded = [this] (const juce::String& name)
     {

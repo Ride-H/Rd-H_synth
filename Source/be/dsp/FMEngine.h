@@ -3,10 +3,12 @@
     FMEngine.h
     DX-style FM engine.
       Phase 1: 2-OP, fixed OP2(mod) → OP1(carrier).
-      Phase 2 (Sprint 1): 4-OP, 4 selectable algorithms, OP4 feedback,
-                          wavetable oscillator, Key Scaling, C-4 ADSR guard.
+      Phase 2: 4-OP, 4 selectable algorithms, OP4 feedback, wavetable
+               oscillator, Key Scaling, ADSR change guard.
       Phase 3: selectable algorithm set — the original 4 (default, unchanged)
-               or the 6-OP DX7 set of 32 (Dx7Algorithms.h).
+               or the 6-OP DX7 set of 32 (Dx7Algorithms.h). The DX7 set uses
+               a four-time / four-level envelope per operator (RateLevelEG.h)
+               instead of the ADSR.
     Anti-aliasing: 4× oversampling at ≤48 kHz, 2× at ≤96 kHz, 1× above.
     Namespace: rdh::synth (REQ-COMPAT-019).
     
@@ -17,8 +19,10 @@
 #include <JuceHeader.h>
 #include "WaveTable.h"
 #include "Dx7Algorithms.h"
+#include "RateLevelEG.h"
 #include <array>
 #include <cmath>
+#include <limits>
 
 namespace rdh::synth {
 
@@ -75,6 +79,19 @@ public:
         adsr.noteOn();
     }
 
+    // Same per-note setup as noteOnHot, for operators whose envelope is
+    // supplied from outside (DX7 set): the ADSR is not started.
+    void noteOnHotNoEnv (float vel, double phaseIncrement, float keyScaleFac, float level) noexcept
+    {
+        velocity       = vel;
+        phaseInc       = phaseIncrement;
+        keyScaleFactor = keyScaleFac;
+        levelVal       = level;
+        levelKey       = levelVal * keyScaleFactor;
+        phase          = 0.0;
+        prevOut1 = prevOut2 = 0.0f;
+    }
+
     void noteOff() { adsr.noteOff(); }
     void reset()   { adsr.reset(); phase = 0.0; prevOut1 = prevOut2 = 0.0f; }
     bool isActive() const { return adsr.isActive(); }
@@ -92,6 +109,18 @@ public:
         const float s   = wtSine (wrap01 (static_cast<float> (phase) + modCycles));
         advancePhase();
         const float o   = s * env * velocity * levelKey;   // = velocity*(level*keyScale): bit-exact
+        prevOut2 = prevOut1;
+        prevOut1 = o;
+        return o;
+    }
+
+    // process() with the envelope value supplied by the caller; identical
+    // arithmetic otherwise.
+    float processWithEnv (float modCycles, float env) noexcept
+    {
+        const float s   = wtSine (wrap01 (static_cast<float> (phase) + modCycles));
+        advancePhase();
+        const float o   = s * env * velocity * levelKey;
         prevOut2 = prevOut1;
         prevOut1 = o;
         return o;
@@ -129,6 +158,16 @@ public:
     // is what every preset without the DX7 schema uses.
     enum class AlgoSet { LegacyV20 = 0, Dx7V21 = 1 };
 
+    // The four envelope values that exist only in the DX7 set; attack, decay,
+    // sustain and release come from OperatorParams (T1, T3, L3, T4).
+    struct OperatorEgExtras
+    {
+        float level1 = 1.0f;     // L1: peak
+        float time2  = 0.001f;   // T2: to the break point
+        float level2 = 1.0f;     // L2: break point
+        float level4 = 0.0f;     // L4: start / end level
+    };
+
     FMEngine() { initPhase1Default(); }
 
     void prepare (double baseSR)
@@ -138,10 +177,18 @@ public:
         const double osRate = baseSR * osRatio;
         for (auto& op : ops)
             op.prepare (osRate);
+        for (auto& e : rlEg)
+            e.prepare (osRate);
+        fadeStep = 1.0f / (RateLevelEG::kGlideSeconds * (float) baseSR);
+        settleSwitch();
     }
 
     void noteOn (float vel, float baseHz)
     {
+        // A voice the synthesiser considers free gets no reset() before a new
+        // note, so a pending set switch is settled here: the note always
+        // starts in the new set.
+        settleSwitch();
         const double osRate = baseSampleRate * osRatio;
         // Per-note hot values are computed here from the cold params,
         // using the same formulas as before → bit-exact.
@@ -156,19 +203,33 @@ public:
             const double inc        = baseHz * (double) p.ratio * det / osRate;
             const float  keyScale   = juce::jmax (0.0f, 1.0f - p.keyScale * ks);
             c.baseInc = inc;   // modulation base for setPitchRatioFactors
-            ops[(size_t) i].noteOnHot (velScaled, inc, keyScale, p.level);
+            if (egMode == EgMode::Adsr)
+            {
+                ops[(size_t) i].noteOnHot (velScaled, inc, keyScale, p.level);
+            }
+            else
+            {
+                ops[(size_t) i].noteOnHotNoEnv (velScaled, inc, keyScale, p.level);
+                rlEg[(size_t) i].noteOn();
+            }
         }
     }
 
+    // Both envelope kinds get the note-off whatever the mode; the inactive
+    // kind is idle, where noteOff does nothing.
     void noteOff()
     {
         for (int i = 0; i < activeOpCount; ++i)
             ops[(size_t) i].noteOff();
+        for (auto& e : rlEg)
+            e.noteOff();
     }
 
     void reset()
     {
+        settleSwitch();
         for (auto& op : ops) op.reset();
+        for (auto& e : rlEg) e.reset();
     }
 
     bool isActive() const
@@ -176,6 +237,8 @@ public:
         if (! enabled) return false;
         for (int i = 0; i < activeOpCount; ++i)
             if (ops[(size_t) i].isActive()) return true;
+        for (const auto& e : rlEg)
+            if (e.isActive()) return true;
         return false;
     }
 
@@ -205,6 +268,31 @@ public:
         }
     }
 
+    // DX7 set only (block-rate): completes the operator's four-time /
+    // four-level envelope from OperatorParams (attack, decay, sustain,
+    // release) plus the four extra values. Pushed to the envelope only when
+    // one of the eight values changed.
+    void setOperatorEg (int idx, const OperatorEgExtras& x) noexcept
+    {
+        if (idx < 0 || idx >= MAX_OPERATORS) return;
+        const OperatorParams& p = opCold[(size_t) idx].params;
+        RateLevelEG::Params rp;
+        rp.time[0]  = p.attack;   rp.level[0] = x.level1;
+        rp.time[1]  = x.time2;    rp.level[1] = x.level2;
+        rp.time[2]  = p.decay;    rp.level[2] = p.sustain;
+        rp.time[3]  = p.release;  rp.level[3] = x.level4;
+        RateLevelEG::Params& last = rlLast[(size_t) idx];
+        bool changed = false;
+        for (int i = 0; i < 4; ++i)
+            changed = changed || ! juce::exactlyEqual (rp.time[i],  last.time[i])
+                              || ! juce::exactlyEqual (rp.level[i], last.level[i]);
+        if (changed)
+        {
+            rlEg[(size_t) idx].setParams (rp);
+            last = rp;
+        }
+    }
+
     // Block-rate pitch & per-OP ratio modulation.
     // Scales each active operator's phase increment around the noteOn-captured
     // baseInc (kept in OperatorCold — hot layout unchanged, zero
@@ -219,14 +307,69 @@ public:
                                          * (double) ratioFactorPerOp[i]);
     }
 
-    // Takes effect at the next setAlgorithm() call (the processor sends both
-    // every block, set first).
-    void setAlgorithmSet (AlgoSet s) noexcept { algoSet = s; }
+    // Called every block, before setAlgorithm(); repeated calls with the same
+    // value change nothing. The envelope kind follows the set and an
+    // envelope's state cannot carry over to the other kind, so a switch always
+    // ends with every operator of both kinds reset. While a note sounds, the
+    // FM output first fades out over 5 ms in the old set; a switch back during
+    // the fade cancels it and fades back in instead.
+    void setAlgorithmSet (AlgoSet s) noexcept
+    {
+        const bool sounding = enabled && anyEnvelopeRunning();
+        switch (switchState)
+        {
+            case SwitchState::Steady:
+                if (s == algoSet) return;
+                pendingSet = s;
+                if (sounding) switchState = SwitchState::FadingOut;
+                else          commitPendingSet();
+                return;
+
+            case SwitchState::FadingOut:          // s is either pendingSet or algoSet
+                if (s == pendingSet)
+                {
+                    if (! sounding) commitPendingSet();
+                    return;
+                }
+                buildTopology (latestAlgorithm);  // cancelled: back to the current set
+                if (sounding)
+                {
+                    switchState = SwitchState::FadingIn;
+                }
+                else
+                {
+                    fadeGain    = 1.0f;
+                    switchState = SwitchState::Steady;
+                }
+                return;
+
+            case SwitchState::FadingIn:
+                if (! sounding)
+                {
+                    if (s == algoSet) { fadeGain = 1.0f; switchState = SwitchState::Steady; }
+                    else              { pendingSet = s; commitPendingSet(); }
+                    return;
+                }
+                if (s == algoSet) return;
+                pendingSet  = s;
+                switchState = SwitchState::FadingOut;   // from the current gain
+                return;
+        }
+    }
 
     // Select an algorithm from the current set. Builds the connection matrix /
     // carrier flags / process order / feedback operator; no per-sample
     // topological work (REQ-FM-011).
     void setAlgorithm (int id) noexcept
+    {
+        latestAlgorithm = id;
+        if (switchState == SwitchState::FadingOut)
+            return;   // keep the old set's topology until the fade completes
+        buildTopology (id);
+    }
+
+private:
+    void buildTopology (int id) noexcept
     {
         clearTopology();
         if (algoSet == AlgoSet::Dx7V21)
@@ -234,13 +377,6 @@ public:
             applyDx7Algorithm (id);
             return;
         }
-
-        // Leaving the DX7 set: OP5/OP6 are no longer processed or released from
-        // here on, so silence them now — a held envelope would otherwise
-        // resume, with no note attached, when the DX7 set comes back.
-        if (activeOpCount > 4)
-            for (int i = 4; i < MAX_OPERATORS; ++i)
-                ops[(size_t) i].reset();
 
         feedbackOp    = FB_OP;
         activeOpCount = 4;
@@ -269,10 +405,12 @@ public:
         }
     }
 
+public:
     // Returns one audio-rate output sample (oversampled internally).
     float processSample() noexcept
     {
         if (! enabled) return 0.0f;
+        if (egMode != EgMode::Adsr || switchState != SwitchState::Steady) return processSampleSlow();
         float acc = 0.0f;
         for (int k = 0; k < osRatio; ++k)
         {
@@ -296,7 +434,114 @@ public:
         return (acc / static_cast<float> (osRatio)) * outputLevel;
     }
 
+    // One line for offline diagnostics: set, envelope kind, and the state of
+    // each operator's ADSR (A/I) and four-time / four-level envelope.
+    juce::String describe() const
+    {
+        static const char stageChar[] = { 'I', 'O', '1', '2', '3', 'H', 'R', 'T' };
+        juce::String adsrStates, rlStates;
+        for (const auto& op : ops) adsrStates << (op.isActive() ? 'A' : 'I');
+        for (const auto& e : rlEg) rlStates << stageChar[(int) e.getStage()];
+        return juce::String ("set=") + (algoSet == AlgoSet::Dx7V21 ? "dx7" : "v20")
+             + " eg=" + (egMode == EgMode::RateLevel ? "rl" : "adsr")
+             + " adsr=" + adsrStates + " rl=" + rlStates
+             + " slow=" + juce::String ((juce::int64) slowSamples)
+             + " switch=" + (switchState == SwitchState::Steady ? "steady"
+                            : switchState == SwitchState::FadingOut ? "out" : "in");
+    }
+
 private:
+    // The DX7-set path (and set-switch fades): same matrix, order and
+    // feedback as processSample(); the envelope source follows egMode.
+    float processSampleSlow() noexcept
+    {
+        ++slowSamples;
+        float acc = 0.0f;
+        for (int k = 0; k < osRatio; ++k)
+        {
+            float out[MAX_OPERATORS] = {};
+            for (int oi = 0; oi < orderCount; ++oi)
+            {
+                const int op = processOrder[oi];
+                float modInput = 0.0f;
+                for (int m = 0; m < activeOpCount; ++m)
+                    if (algorithm[(size_t) m][(size_t) op]) modInput += out[(size_t) m];
+
+                const float fb = (op == feedbackOp) ? feedbackAmount * ops[(size_t) op].prevAvg() : 0.0f;
+                out[(size_t) op] = (egMode == EgMode::RateLevel)
+                                 ? ops[(size_t) op].processWithEnv (modInput + fb, rlEg[(size_t) op].getNextSample())
+                                 : ops[(size_t) op].process (modInput + fb);
+            }
+
+            float carrierSum = 0.0f;
+            for (int c = 0; c < activeOpCount; ++c)
+                if (isCarrier[(size_t) c]) carrierSum += out[(size_t) c];
+            acc += carrierSum;
+        }
+        float y = acc / static_cast<float> (osRatio);
+        if (switchState != SwitchState::Steady)
+            y *= advanceFade();
+        return y * outputLevel;
+    }
+
+    // Gain for the current base-rate sample, then one step towards 0 (fading
+    // out) or 1 (fading back in).
+    float advanceFade() noexcept
+    {
+        const float g = fadeGain;
+        if (switchState == SwitchState::FadingOut)
+        {
+            fadeGain -= fadeStep;
+            if (fadeGain <= 0.0f)
+                commitPendingSet();
+        }
+        else if (switchState == SwitchState::FadingIn)
+        {
+            fadeGain += fadeStep;
+            if (fadeGain >= 1.0f)
+            {
+                fadeGain    = 1.0f;
+                switchState = SwitchState::Steady;
+            }
+        }
+        return g;
+    }
+
+    // The pending set becomes current: topology from the latest algorithm
+    // number, every envelope of both kinds reset.
+    void commitPendingSet() noexcept
+    {
+        algoSet = pendingSet;
+        egMode  = (algoSet == AlgoSet::Dx7V21) ? EgMode::RateLevel : EgMode::Adsr;
+        buildTopology (latestAlgorithm);
+        for (auto& op : ops) op.reset();
+        for (auto& e : rlEg) e.reset();
+        fadeGain    = 1.0f;
+        switchState = SwitchState::Steady;
+    }
+
+    // Ends a switch at once (reset / prepare / noteOn): a pending set is
+    // committed, a cancelled one simply returns to full gain.
+    void settleSwitch() noexcept
+    {
+        if (switchState == SwitchState::FadingOut)
+        {
+            commitPendingSet();
+        }
+        else if (switchState == SwitchState::FadingIn)
+        {
+            fadeGain    = 1.0f;
+            switchState = SwitchState::Steady;
+        }
+    }
+
+    bool anyEnvelopeRunning() const noexcept
+    {
+        for (const auto& op : ops)  if (op.isActive()) return true;
+        for (const auto& e : rlEg)  if (e.isActive())  return true;
+        return false;
+    }
+
     void clearTopology() noexcept
     {
         for (auto& row : algorithm) row.fill (false);
@@ -337,7 +582,7 @@ private:
     struct OperatorCold
     {
         OperatorParams params;
-        float lastA = -1.0f, lastD = -1.0f, lastS = -1.0f, lastR = -1.0f; // C-4 guard cache
+        float lastA = -1.0f, lastD = -1.0f, lastS = -1.0f, lastR = -1.0f; // ADSR change-guard cache
         double baseInc = 0.0; // noteOn increment, modulation base (cold — hot layout unchanged)
     };
     std::array<OperatorCold, MAX_OPERATORS> opCold;
@@ -353,6 +598,30 @@ private:
     float  feedbackAmount = 0.0f;
     int    osRatio        = 4;
     double baseSampleRate = 44100.0;
+
+    // DX7-set envelope state. Kept after every member above so the layout the
+    // original set uses is unchanged.
+    enum class EgMode { Adsr, RateLevel };
+    EgMode egMode = EgMode::Adsr;
+    std::array<RateLevelEG, MAX_OPERATORS> rlEg;
+    std::array<RateLevelEG::Params, MAX_OPERATORS> rlLast = makeUnsetParams();
+    juce::uint64 slowSamples = 0;   // diagnostics: samples rendered on the DX7 / fade path
+
+    enum class SwitchState { Steady, FadingOut, FadingIn };
+    SwitchState switchState     = SwitchState::Steady;
+    AlgoSet     pendingSet      = AlgoSet::LegacyV20;
+    int         latestAlgorithm = 0;
+    float       fadeGain        = 1.0f;
+    float       fadeStep        = 1.0f / (RateLevelEG::kGlideSeconds * 44100.0f);
+
+    static std::array<RateLevelEG::Params, MAX_OPERATORS> makeUnsetParams() noexcept
+    {
+        std::array<RateLevelEG::Params, MAX_OPERATORS> a;
+        for (auto& p : a)
+            for (int i = 0; i < 4; ++i)
+                p.time[i] = p.level[i] = std::numeric_limits<float>::quiet_NaN();   // never equal: first push always applies
+        return a;
+    }
 };
 
 } // namespace rdh::synth
