@@ -162,3 +162,21 @@ target_link_libraries(RdhEngineTest
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags
 )
+
+# ==============================================================================
+# MPE pitch-bend test (RdhSynthesiser and voices driven with MIDI, no
+# processor). RDH_ENGINE_PROBES logs each voice's segments and exposes the FM
+# engine; PluginProcessor.h stops a plugin build that defines it.
+# ==============================================================================
+juce_add_console_app(RdhMpeTest PRODUCT_NAME "RdhMpeTest")
+juce_generate_juce_header(RdhMpeTest)
+target_sources(RdhMpeTest PRIVATE render/MpeTest.cpp)
+target_include_directories(RdhMpeTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+target_compile_definitions(RdhMpeTest PRIVATE RDH_ENGINE_PROBES=1 JUCE_STANDALONE_APPLICATION=1)
+target_link_libraries(RdhMpeTest
+    PRIVATE
+        juce::juce_audio_basics
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)

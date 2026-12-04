@@ -18,7 +18,10 @@
 #include <JuceHeader.h>
 #include "dsp/FMEngine.h"
 #include "dsp/NoiseGenerator.h"
+#include "MpeState.h"
+#include "dsp/ModMatrix.h"
 #include <array>
+#include <cstdint>
 #include <vector>
 
 //==============================================================================
@@ -61,6 +64,7 @@ public:
         for (auto& f : iirFilter) f.reset();
         fmEngine.prepare  (newRate);
         noiseGen.prepare  (newRate);
+        mpeRampLength = juce::jmax (1, (int) std::lround (0.005 * newRate));
     }
 
     //==========================================================================
@@ -70,6 +74,7 @@ public:
         baseFreqHz      = juce::MidiMessage::getMidiNoteInHertz (midiNote);
         currentVelocity = velocity;
         fadeLeft        = 0;
+        mpeBeginNote();
 
         for (auto& uniPhases : phase)
             for (auto& p : uniPhases) p = 0.0;
@@ -78,8 +83,30 @@ public:
         pitchEnvelope.noteOn();
         filterEnv.noteOn();          // propagate noteOn to every EG (multi-EG lifecycle)
         filterSubCount = 0;
+        const bool noteMatrix = noteCtx != nullptr && noteCtx->active;
+        NoteEval eval {};
+        if (noteMatrix)
+        {
+            // The note starts with its own matrix values: the levels
+            // are read by the FM noteOn, the factors are built from its baseInc.
+            eval = evaluateNoteMatrix();
+            for (int i = 0; i < 4; ++i)
+                fmEngine.setOperatorLevel (i, eval.level[i]);
+        }
         fmEngine.noteOn (velocity, static_cast<float> (baseFreqHz));
         noiseGen.noteOn (velocity);
+        if (noteMatrix)
+        {
+            pitchModFactor = (double) eval.pitch;
+            setFMPitchRatioFactors (eval.pitch, eval.ratio);
+            cutoffSmoothed.setCurrentAndTargetValue (eval.cutoff);   // not the previous note's value
+            resoTarget = eval.reso;
+        }
+        noteGain = noteGainStart = noteGainTarget = eval.gain;
+        noteGainPos = mpeRampLength;
+        noteGainOn  = noteMatrix && (noteCtx->gain || eval.gain != 1.0f);
+        if (mpeBendCur != 0.0)   // a zero initial sum leaves the FM factors alone
+            mpeSyncFm (mpeEffectiveRatio());
     }
 
     void stopNote (float /*velocity*/, bool allowTailOff) override
@@ -107,6 +134,10 @@ public:
     void pitchWheelMoved (int) override {}
     void controllerMoved (int, int) override {}
 
+    // Polyphonic aftertouch for this voice's note and channel: Note Pressure
+    // (with MPE on or off; with MPE on the synthesiser skips frozen voices).
+    void aftertouchChanged (int value) override { mpe.pressure = (float) value / 127.0f; }
+
     //==========================================================================
     void renderNextBlock (juce::AudioBuffer<float>& buffer,
                           int startSample, int numSamples) override
@@ -116,7 +147,6 @@ public:
         if (! anyEnvelopeActive()) { finishNote (startSample); return; }
 
         const double sr    = getSampleRate();
-        const int    numCh = buffer.getNumChannels();
 
         // Block-rate voice-wide pitch modulation. factor==1.0 (default /
         // matrix off) leaves baseF bit-identical to baseFreqHz.
@@ -132,91 +162,21 @@ public:
                                 ? 0.18f / static_cast<float> (numUnison * activeOscs)
                                 : 0.0f;
 
-        for (int i = 0; i < numSamples; ++i)
+        // MPE: while a pitch bend is applied or ramping, the block is drawn in
+        // short segments with the bend's factor updated between them (a
+        // separate function, so this path stays as it was).
+       #ifdef RDH_ENGINE_PROBES
+        if (! (mpeRampActive || mpeBendRatio != 1.0 || noteGainOn || mpeForceSegments))
+            probeSegments.push_back ({ startSample, numSamples, mpeBendCur, 1.0 });
+       #endif
+        if (mpeRampActive || mpeBendRatio != 1.0 || noteGainOn || mpeForceSegments)
         {
-            // --- Pitch envelope (exp2f + early exit when amount == 0) ---
-            const float pitchEnvSamp = pitchEnvelope.getNextSample();
-            double modFreq = baseF;
-            if (pitchEnvAmountSemitones != 0.0f)
-                modFreq *= static_cast<double> (
-                    std::exp2f (pitchEnvSamp * pitchEnvAmountSemitones / 12.0f));
-
-            // --- OSC (unison) — cached detuneMultiplier avoids per-sample std::pow ---
-            float oscSum = 0.0f;
-            for (int u = 0; u < numUnison; ++u)
-            {
-                const double freq = modFreq * uniDetuneMultiplier[u]; // cached multiplier, no std::pow
-
-                for (int o = 0; o < NUM_OSCS; ++o)
-                {
-                    if (!oscEnabled[o]) continue;
-                    oscSum      += generateSample (phase[u][o], waveTypes[o]);
-                    phase[u][o] += freq / sr;
-                    if (phase[u][o] >= 1.0) phase[u][o] -= 1.0;
-                }
-            }
-
-            // --- OSC gain envelope ---
-            const float envVal = oscEnv.getNextSample();
-
-            // --- FM (NOT multiplied by gainScale or oscEnv; has its own EG) ---
-            const float fmSamp = fmEngine.processSample();
-
-            // --- Noise ---
-            const float noiseRaw      = noiseGen.processSample();
-            const float noiseToFilter = noiseRaw * noiseGen.getFilterSend();
-            const float noiseDirect   = noiseRaw * noiseGen.getDirectOut();
-
-            // --- Signal path ---
-            // OSC × oscEnv(gain) → Mixer → Filter
-            // FM: independent EG, no oscEnv scaling
-            // Noise filterSend: own EG inside NoiseGen, no oscEnv scaling
-            const float toFilter = oscSum * gainScale * envVal * currentVelocity
-                                   + fmSamp
-                                   + noiseToFilter;
-
-            // Per-64-sample coefficient path (FilterEnv / matrix Cutoff-Reso).
-            // Default (voiceFilterPath == false) skips everything → legacy
-            // processor-side coefficients stay in charge, output bit-exact.
-            if (voiceFilterPath)
-            {
-                const float fenv = filterEnv.getNextSample(); // per-sample EG advance
-                if (filterSubCount == 0)
-                {
-                    const float base = cutoffSmoothed.skip (64);
-                    const float eff  = juce::jlimit (20.0f, (float) (sr * 0.49),
-                                                     base * std::exp2f (fenv * filterEnvAmount * 7.0f));
-                    iirFilter[0].setCoefficients (
-                        juce::IIRCoefficients::makeLowPass (sr, eff, resoTarget));
-                }
-                if (++filterSubCount >= 64) filterSubCount = 0;
-            }
-
-            const float filtered = iirFilter[0].processSingleSampleRaw (toFilter);
-
-            // Noise direct-out bypasses filter
-            float finalOut = filtered + noiseDirect;
-
-            // Auto reduce fade-out: gain (L - j) / L on its j-th sample, then
-            // the voice stops. Voices that are not fading are not multiplied.
-            bool fadeDone = false;
-            if (fadeLeft > 0)
-            {
-                if (fadeLeft == fadeLength)
-                    logFade (true, startSample + i);
-                finalOut *= (float) fadeLeft / (float) fadeLength;
-                fadeDone = (--fadeLeft == 0);
-            }
-
-            for (int ch = 0; ch < numCh; ++ch)
-                buffer.addSample (ch, startSample + i, finalOut);
-
-            if (fadeDone)
-            {
-                logFade (false, startSample + i + 1);
-                stopNote (0.0f, false);
+            if (renderMpeSegments (buffer, startSample, numSamples, sr, gainScale))
                 return;
-            }
+        }
+        else if (renderSamples (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
+        {
+            return;
         }
 
         if (! anyEnvelopeActive())
@@ -269,7 +229,12 @@ public:
 
     void setFMPitchRatioFactors (float pitchFactor, const float* ratioFactorPerOp)
     {
-        fmEngine.setPitchRatioFactors (pitchFactor, ratioFactorPerOp);
+        fmMatrixPitch = pitchFactor;
+        std::copy (ratioFactorPerOp, ratioFactorPerOp + rdh::synth::FMEngine::MAX_OPERATORS, fmMatrixRatios.begin());
+        if (mpeAppliedRatio != 1.0)
+            fmEngine.setPitchRatioFactors ((float) ((double) pitchFactor * mpeAppliedRatio), ratioFactorPerOp);
+        else
+            fmEngine.setPitchRatioFactors (pitchFactor, ratioFactorPerOp);
     }
 
     // Enables the per-64-sample coefficient path. While active the
@@ -343,6 +308,130 @@ public:
     bool isFadingOut()        const noexcept { return fadeLeft > 0; }
     int  getFadeSamplesLeft() const noexcept { return fadeLeft; }
 
+    //==========================================================================
+    // MPE (driven by RdhSynthesiser on the audio thread). The voice keeps its
+    // note's channel, zone, generation and per-note values; "frozen" means the
+    // note was released (or a newer note took its channel) and no longer
+    // follows its member channel.
+    struct MpeContext
+    {
+        const rdh::synth::MpeState* state = nullptr;
+        const rdh::synth::MpeStart* start = nullptr;
+    };
+    void setMpeContext (const MpeContext& c) noexcept   { mpeCtx = c; }
+
+    // Per-note Mod Matrix: the processor's block context, set once.
+    void setNoteMatrixContext (const rdh::synth::NoteMatrixContext* c) noexcept { noteCtx = c; }
+
+    // Block start, per-note evaluation on: this voice's filter target, pitch
+    // and FM factors, operator levels 1-4 and note gain from the block's
+    // instance sources and its own Note Pressure / Note Slide.
+    void applyNoteMatrix (bool filterPath) noexcept
+    {
+        const auto e = evaluateNoteMatrix();
+        setFilterTarget (e.cutoff, e.reso, filterPath);
+        pitchModFactor = (double) e.pitch;
+        setFMPitchRatioFactors (e.pitch, e.ratio);
+        for (int i = 0; i < 4; ++i)
+            fmEngine.setOperatorLevel (i, e.level[i]);
+        setNoteGainTarget (e.gain, noteCtx->gain);
+    }
+
+    // Block start, per-note evaluation off: a note gain still applied moves
+    // to 1 over L samples, then the voice stops applying it.
+    void noteMatrixOff() noexcept
+    {
+        if (noteGainOn)
+            setNoteGainTarget (1.0f, false);
+    }
+
+    float getNotePressure() const noexcept { return mpe.pressure; }
+
+    // Note Slide with the zone master's CC74 added, clamped to +-1.
+    float getNoteSlideTotal() const noexcept
+    {
+        return juce::jlimit (-1.0f, 1.0f, mpe.slide + mpeMasterSlide());
+    }
+
+    int           getMpeChannel()    const noexcept     { return mpe.channel; }
+    int           getMpeZone()       const noexcept     { return mpe.zone; }
+    std::uint32_t getMpeGeneration() const noexcept     { return mpe.generation; }
+    bool          isMpeFrozen()      const noexcept     { return mpe.frozen; }
+    void mpeFreeze() noexcept
+    {
+        if (mpe.frozen)
+            return;
+        mpe.frozenPerNote = mpePerNoteSemitones();
+        mpe.frozen = true;
+    }
+
+    // A newer note started on this voice's channel: the per-note bend stays at
+    // its semitones. Not "frozen": polyphonic aftertouch, addressed
+    // by note number, still reaches the voice while its key is down.
+    void mpeFixPerNote() noexcept
+    {
+        if (mpe.frozen || mpe.perNoteFixed)
+            return;
+        mpe.frozenPerNote = mpePerNoteSemitones();
+        mpe.perNoteFixed  = true;
+    }
+    void          mpeSetNoteBend     (int bend14) noexcept  { mpe.bend = bend14; mpeRetarget(); }
+    void          mpeSetNotePressure (float p)    noexcept  { mpe.pressure = p; }
+    void          mpeSetNoteSlide    (float s)    noexcept  { mpe.slide = s; }
+
+    // The voice's channel left its zone (zone layout change): it keeps its
+    // values and no longer follows the zone's master.
+    void mpeLeaveZone() noexcept
+    {
+        mpeFreeze();
+        mpe.fixedMaster      = mpeMasterSemitones();
+        mpe.fixedMasterSlide = mpeMasterSlide();
+        mpe.leftZone    = true;
+    }
+
+    // A bend input changed (member or master bend, a range, the zone): the
+    // total becomes the ramp's new target. An unchanged target changes nothing.
+    void mpeRetarget() noexcept
+    {
+        const double target = mpePerNoteSemitones() + mpeMasterSemitones();
+        if (juce::exactlyEqual (target, mpeBendTarget))
+            return;
+        mpeBendStart  = mpeBendCur;
+        mpeBendTarget = target;
+        mpeRampStep   = 0;
+        mpeRampLeft   = 0;
+        mpeRampLast   = false;
+        mpeRampActive = true;
+    }
+
+   #if RDH_TEST_HOOKS
+    void   setMpeForceSegments (bool on) noexcept { mpeForceSegments = on; }
+   #endif
+   #ifdef RDH_ENGINE_PROBES
+    const rdh::synth::FMEngine& probeFmEngine() const noexcept { return fmEngine; }
+    // Each renderSamples call since the last take: its position in the
+    // block, length, bend (semitones) and the (capped) factor used.
+    struct ProbeSegment { int start = 0, length = 0; double semitones = 0.0, ratio = 1.0; };
+    std::vector<ProbeSegment> probeTakeSegments() { auto s = probeSegments; probeSegments.clear(); return s; }
+    double probeMpeTarget()  const noexcept { return mpeBendTarget; }
+    bool   probeMpeRamping() const noexcept { return mpeRampActive; }
+   #endif
+
+    juce::String describeMpe() const
+    {
+        return "ch=" + juce::String (mpe.channel) + " z=" + juce::String (mpe.zone)
+             + " gen=" + juce::String ((juce::int64) mpe.generation)
+             + " frz=" + juce::String (mpe.frozen ? 1 : 0) + " fix=" + juce::String (mpe.perNoteFixed ? 1 : 0)
+             + " left=" + juce::String (mpe.leftZone ? 1 : 0)
+             + " bend=" + juce::String (mpe.bend)
+             + " pres=" + juce::String (mpe.pressure, 4) + " slide=" + juce::String (mpe.slide, 4)
+             + " slidetot=" + juce::String (getNoteSlideTotal(), 4)
+             + " gain=" + juce::String (noteGain, 6) + "/" + juce::String (noteGainTarget, 6)
+             + ":" + juce::String (juce::jmax (0, mpeRampLength - noteGainPos)) + " gon=" + juce::String (noteGainOn ? 1 : 0)
+             + " semi=" + juce::String (mpeBendCur, 6) + "/" + juce::String (mpeBendTarget, 6)
+             + " ramp=" + juce::String (mpeRampActive ? 1 : 0) + ":" + juce::String (mpeRampStep);
+    }
+
    #if RDH_TEST_HOOKS
     // Renderer diagnostics (message thread, between blocks): fades that began
     // or ended since the last call, with the sample offset within the block.
@@ -356,6 +445,316 @@ public:
    #endif
 
 private:
+    // The per-sample voice loop (kept out of line so that what calls it, with
+    // or without MPE, does not change how it is compiled). Adds n samples to
+    // target from targetStart; absStart is the same position in the block
+    // (fade log). Returns true when an auto reduce fade ended and stopped the
+    // voice.
+    RDH_NOINLINE bool renderSamples (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
+                                     double sr, double baseF, float gainScale) noexcept
+    {
+        const int numCh = target.getNumChannels();
+
+        for (int i = 0; i < n; ++i)
+        {
+            // --- Pitch envelope (exp2f + early exit when amount == 0) ---
+            const float pitchEnvSamp = pitchEnvelope.getNextSample();
+            double modFreq = baseF;
+            if (pitchEnvAmountSemitones != 0.0f)
+                modFreq *= static_cast<double> (
+                    std::exp2f (pitchEnvSamp * pitchEnvAmountSemitones / 12.0f));
+
+            // --- OSC (unison) — cached detuneMultiplier avoids per-sample std::pow ---
+            float oscSum = 0.0f;
+            for (int u = 0; u < numUnison; ++u)
+            {
+                const double freq = modFreq * uniDetuneMultiplier[u]; // cached multiplier, no std::pow
+
+                for (int o = 0; o < NUM_OSCS; ++o)
+                {
+                    if (!oscEnabled[o]) continue;
+                    oscSum      += generateSample (phase[u][o], waveTypes[o]);
+                    phase[u][o] += freq / sr;
+                    if (phase[u][o] >= 1.0) phase[u][o] -= 1.0;
+                }
+            }
+
+            // --- OSC gain envelope ---
+            const float envVal = oscEnv.getNextSample();
+
+            // --- FM (NOT multiplied by gainScale or oscEnv; has its own EG) ---
+            const float fmSamp = fmEngine.processSample();
+
+            // --- Noise ---
+            const float noiseRaw      = noiseGen.processSample();
+            const float noiseToFilter = noiseRaw * noiseGen.getFilterSend();
+            const float noiseDirect   = noiseRaw * noiseGen.getDirectOut();
+
+            // --- Signal path ---
+            // OSC × oscEnv(gain) → Mixer → Filter
+            // FM: independent EG, no oscEnv scaling
+            // Noise filterSend: own EG inside NoiseGen, no oscEnv scaling
+            const float toFilter = oscSum * gainScale * envVal * currentVelocity
+                                   + fmSamp
+                                   + noiseToFilter;
+
+            // Per-64-sample coefficient path (FilterEnv / matrix Cutoff-Reso).
+            // Default (voiceFilterPath == false) skips everything → legacy
+            // processor-side coefficients stay in charge, output bit-exact.
+            if (voiceFilterPath)
+            {
+                const float fenv = filterEnv.getNextSample(); // per-sample EG advance
+                if (filterSubCount == 0)
+                {
+                    const float base = cutoffSmoothed.skip (64);
+                    const float eff  = juce::jlimit (20.0f, (float) (sr * 0.49),
+                                                     base * std::exp2f (fenv * filterEnvAmount * 7.0f));
+                    iirFilter[0].setCoefficients (
+                        juce::IIRCoefficients::makeLowPass (sr, eff, resoTarget));
+                }
+                if (++filterSubCount >= 64) filterSubCount = 0;
+            }
+
+            const float filtered = iirFilter[0].processSingleSampleRaw (toFilter);
+
+            // Noise direct-out bypasses filter
+            float finalOut = filtered + noiseDirect;
+
+            // Auto reduce fade-out: gain (L - j) / L on its j-th sample, then
+            // the voice stops. Voices that are not fading are not multiplied.
+            bool fadeDone = false;
+            if (fadeLeft > 0)
+            {
+                if (fadeLeft == fadeLength)
+                    logFade (true, absStart + i);
+                finalOut *= (float) fadeLeft / (float) fadeLength;
+                fadeDone = (--fadeLeft == 0);
+            }
+
+            for (int ch = 0; ch < numCh; ++ch)
+                target.addSample (ch, targetStart + i, finalOut);
+
+            if (fadeDone)
+            {
+                logFade (false, absStart + i + 1);
+                stopNote (0.0f, false);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Segments: while the bend ramps, the block is drawn in
+    // segments of at most 16 samples; at each segment start (r = 0) the ramp
+    // steps: k + 1, current = start + (target - start) * min (1, 16 k / L),
+    // r = 16. r carries over between calls, and the ramp ends after the
+    // segment in which min (...) reached 1. With the ramp done and the factor
+    // constant the rest is one call. Before each call the (capped) factor
+    // goes to the oscillators and, when it changed, to the FM engine.
+    // Returns as renderSamples; the caller ends the note once, at the end.
+    RDH_NOINLINE bool renderMpeSegments (juce::AudioBuffer<float>& buffer, int startSample, int numSamples,
+                                         double sr, float gainScale) noexcept
+    {
+        int done = 0;
+        while (done < numSamples)
+        {
+            const bool segmented = mpeRampActive || noteGainOn || mpeForceSegments;
+            if (segmented && mpeRampLeft == 0)
+            {
+                if (mpeRampActive)
+                {
+                    ++mpeRampStep;
+                    const double frac = juce::jmin (1.0, 16.0 * (double) mpeRampStep / (double) mpeRampLength);
+                    mpeBendCur   = mpeBendStart + (mpeBendTarget - mpeBendStart) * frac;
+                    mpeBendRatio = std::exp2 (mpeBendCur / 12.0);
+                    mpeRampLast  = frac >= 1.0;
+                }
+                mpeRampLeft = 16;
+            }
+            const int len = segmented ? juce::jmin (mpeRampLeft, numSamples - done) : numSamples - done;
+            const double r = mpeEffectiveRatio();
+            mpeSyncFm (r);
+           #ifdef RDH_ENGINE_PROBES
+            probeSegments.push_back ({ startSample + done, len, mpeBendCur, r });
+           #endif
+            if (noteGainOn)
+            {
+                // (d) the segment is drawn into the voice's work area, then
+                // added to every output channel with the per-sample note gain
+                // (also the part drawn before a fade ended).
+                std::fill (noteWork.begin(), noteWork.begin() + len, 0.0f);
+                float* workChannels[1] = { noteWork.data() };
+                juce::AudioBuffer<float> work (workChannels, 1, len);
+                const bool ended = renderSamples (work, 0, len, startSample + done, sr,
+                                                  baseFreqHz * pitchModFactor * r, gainScale);
+                if (noteGainPos >= mpeRampLength)          // settled: one gain for the segment
+                {
+                    for (int i = 0; i < len; ++i)
+                        noteWork[(size_t) i] *= noteGain;
+                }
+                else
+                {
+                    for (int i = 0; i < len; ++i)
+                    {
+                        if (noteGainPos < mpeRampLength)
+                        {
+                            ++noteGainPos;
+                            noteGain = noteGainPos >= mpeRampLength
+                                         ? noteGainTarget
+                                         : noteGainStart + (noteGainTarget - noteGainStart) * (float) noteGainPos / (float) mpeRampLength;
+                        }
+                        noteWork[(size_t) i] *= noteGain;
+                    }
+                }
+                for (int ch = 0; ch < buffer.getNumChannels(); ++ch)
+                {
+                    float* out = buffer.getWritePointer (ch, startSample + done);
+                    for (int i = 0; i < len; ++i)
+                        out[i] += noteWork[(size_t) i];
+                }
+                if (ended)
+                    return true;
+            }
+            else if (renderSamples (buffer, startSample + done, len, startSample + done, sr,
+                                    baseFreqHz * pitchModFactor * r, gainScale))
+            {
+                return true;
+            }
+            done += len;
+            if (segmented)
+            {
+                mpeRampLeft -= len;
+                if (mpeRampLeft == 0 && mpeRampLast)
+                    mpeRampActive = mpeRampLast = false;
+            }
+        }
+        return false;
+    }
+
+    // Note start, MPE on or off: drop everything the previous note left, then,
+    // if the synthesiser started this note with MPE on, take its channel's
+    // values. A voice started with MPE off has no channel and gets no MPE
+    // messages.
+    void mpeBeginNote() noexcept
+    {
+        mpe = MpeVoiceState{};
+        mpeBendCur = mpeBendStart = mpeBendTarget = 0.0;
+        mpeBendRatio    = 1.0;
+        mpeAppliedRatio = 1.0;   // FMEngine::noteOn starts every operator at its baseInc
+        mpeRampStep = mpeRampLeft = 0;
+        mpeRampActive = mpeRampLast = false;
+        const auto* s = mpeCtx.start;
+        if (s == nullptr || ! s->mpe)
+            return;
+        mpe.channel    = s->channel;
+        mpe.zone       = s->zone;
+        mpe.role       = s->role;
+        mpe.generation = s->generation;
+        if (s->role == rdh::synth::MpeRole::Member)
+        {
+            mpe.bend     = s->bend;
+            mpe.pressure = (float) s->pressure / 127.0f;
+            mpe.slide    = rdh::synth::mpeSlideFromCC (s->cc74);
+        }
+        mpeBendCur = mpeBendTarget = mpePerNoteSemitones() + mpeMasterSemitones();
+        mpeBendRatio = std::exp2 (mpeBendCur / 12.0);
+    }
+
+    struct NoteEval
+    {
+        float cutoff = 8000.0f, reso = 1.0f, pitch = 1.0f, gain = 1.0f;
+        float ratio[rdh::synth::FMEngine::MAX_OPERATORS] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+        float level[4] = {};
+    };
+
+    // The processor's formulas, with this voice's offsets (noteCtx active).
+    NoteEval evaluateNoteMatrix() const noexcept
+    {
+        const auto& c = *noteCtx;
+        NoteEval e;
+        float gain = 1.0f;
+        const auto o = c.matrix->noteOffsets (c.instance, mpe.pressure, getNoteSlideTotal(), gain);
+        e.cutoff = juce::jlimit (20.0f, c.cutoffMax, c.cutoff * std::exp2f (o.cutoffOct));
+        e.reso   = juce::jlimit (0.1f, 10.0f, c.resonance + o.resoAdd);
+        e.pitch  = std::exp2f (o.pitchSemis / 12.0f);
+        for (int i = 0; i < 4; ++i)
+        {
+            e.ratio[i] = std::exp2f (o.opRatioOct[i]);
+            e.level[i] = juce::jlimit (0.0f, 1.0f, c.opLevel[i] + o.opLevelAdd[i]);
+        }
+        e.gain = c.gain ? gain : 1.0f;
+        return e;
+    }
+
+    // A new note gain target: a linear move over L samples from the current
+    // value. `keepOn`: a note Volume slot exists; without one the gain stops
+    // being applied once it is back at 1.
+    void setNoteGainTarget (float target, bool keepOn) noexcept
+    {
+        if (! juce::exactlyEqual (target, noteGainTarget))
+        {
+            noteGainStart  = noteGain;
+            noteGainTarget = target;
+            noteGainPos    = 0;
+        }
+        const bool settled = noteGainPos >= mpeRampLength && juce::exactlyEqual (noteGain, 1.0f);
+        noteGainOn = keepOn || ! settled;
+    }
+
+    float mpeMasterSlide() const noexcept
+    {
+        if (mpe.leftZone)
+            return mpe.fixedMasterSlide;
+        if (mpe.channel == 0 || mpeCtx.state == nullptr || mpe.zone < 0)
+            return 0.0f;
+        return rdh::synth::mpeSlideFromCC (mpeCtx.state->zones[(size_t) mpe.zone].masterCC74);
+    }
+
+    // Bend terms in semitones: per-note (kept once released or once a newer
+    // note took the channel) and master (kept once the channel left its zone).
+    double mpePerNoteSemitones() const noexcept
+    {
+        if (mpe.frozen || mpe.perNoteFixed)
+            return mpe.frozenPerNote;
+        if (mpe.role != rdh::synth::MpeRole::Member || mpeCtx.state == nullptr || mpe.zone < 0)
+            return 0.0;
+        return rdh::synth::MpeState::bendToUnit (mpe.bend) * (double) mpeCtx.state->perNoteRange (mpe.zone);
+    }
+
+    double mpeMasterSemitones() const noexcept
+    {
+        if (mpe.leftZone)
+            return mpe.fixedMaster;
+        if (mpe.channel == 0 || mpeCtx.state == nullptr || mpe.zone < 0)
+            return 0.0;
+        const auto& z = mpeCtx.state->zones[(size_t) mpe.zone];
+        return rdh::synth::MpeState::bendToUnit (z.masterBend) * (double) z.masterRange;
+    }
+
+    // The bend's frequency factor, capped so that the oscillator's base
+    // frequency stays at or below 0.45 sr (with room for a positive pitch
+    // envelope): the oscillator phase steps below 1 even with unison detune.
+    double mpeEffectiveRatio() const noexcept
+    {
+        if (mpeBendRatio == 1.0)
+            return 1.0;
+        const double fMax = 0.45 * getSampleRate()
+                          / std::exp2 ((double) juce::jmax (0.0f, pitchEnvAmountSemitones) / 12.0);
+        const double base = baseFreqHz * pitchModFactor;
+        return base * mpeBendRatio > fMax ? fMax / base : mpeBendRatio;
+    }
+
+    // The FM operators get matrix pitch x bend (as float) when the capped bend
+    // factor differs from the one they have.
+    void mpeSyncFm (double r) noexcept
+    {
+        if (juce::exactlyEqual (r, mpeAppliedRatio))
+            return;
+        mpeAppliedRatio = r;
+        fmEngine.setPitchRatioFactors ((float) ((double) fmMatrixPitch * r), fmMatrixRatios.data());
+    }
+
     void finishNote (int offset) noexcept
     {
         if (fadeLeft > 0)
@@ -442,8 +841,60 @@ private:
 
     int fadeLeft   = 0;   // auto reduce fade-out: samples left (0 = not fading)
     int fadeLength = 1;
+
+    // MPE (kept after every member above).
+    struct MpeVoiceState
+    {
+        int                   channel    = 0;      // 0: started with MPE off
+        int                   zone       = -1;
+        rdh::synth::MpeRole   role       = rdh::synth::MpeRole::Outside;
+        std::uint32_t         generation = 0;
+        bool                  frozen     = false;
+        bool                  perNoteFixed = false;   // a newer note took the channel
+        bool                  leftZone   = false;
+        int                   bend       = 8192;   // per-note values
+        float                 pressure   = 0.0f;   // Note Pressure 0..1
+        float                 slide      = 0.0f;   // Note Slide -1..1
+        double                frozenPerNote = 0.0; // per-note bend (semitones) kept once frozen or fixed
+        double                fixedMaster   = 0.0; // master bend (semitones) kept once out of the zone
+        float                 fixedMasterSlide = 0.0f; // master CC74 (Note Slide) kept once out of the zone
+    };
+    MpeVoiceState mpe;
+    MpeContext    mpeCtx;
+
+    // MPE pitch bend (semitones) and its ramp.
+    double mpeBendCur      = 0.0;
+    double mpeBendStart    = 0.0;
+    double mpeBendTarget   = 0.0;
+    double mpeBendRatio    = 1.0;   // exp2 (mpeBendCur / 12)
+    double mpeAppliedRatio = 1.0;   // capped ratio last given to the FM engine
+    int    mpeRampLength   = 221;   // lround (0.005 sr)
+    int    mpeRampStep     = 0;     // k
+    int    mpeRampLeft     = 0;     // samples left in the current 16-sample segment
+    bool   mpeRampActive   = false;
+    bool   mpeRampLast     = false; // the current segment reached the target
+    float  fmMatrixPitch   = 1.0f;  // the processor's FM pitch / ratio factors
+   #ifdef RDH_ENGINE_PROBES
+    std::vector<ProbeSegment> probeSegments;
+   #endif
+   #if RDH_TEST_HOOKS
+    bool   mpeForceSegments = false; // test builds: segments with a constant factor
+   #else
+    static constexpr bool mpeForceSegments = false;
+   #endif
+    std::array<float, rdh::synth::FMEngine::MAX_OPERATORS> fmMatrixRatios { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
    #if RDH_TEST_HOOKS
     std::array<FadeEvent, 8> fadeLog {};
     int fadeLogCount = 0;
    #endif
+
+    // Per-note Mod Matrix and the note gain; after the
+    // existing members so that their layout stays as it was.
+    const rdh::synth::NoteMatrixContext* noteCtx = nullptr;
+    bool   noteGainOn     = false;   // segments draw into noteWork and apply noteGain
+    float  noteGain       = 1.0f;
+    float  noteGainStart  = 1.0f;
+    float  noteGainTarget = 1.0f;
+    int    noteGainPos    = 221;     // samples of the current move done (>= L: settled)
+    std::array<float, 16> noteWork {};
 };

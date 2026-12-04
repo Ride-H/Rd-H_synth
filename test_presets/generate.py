@@ -2,7 +2,7 @@
 """
 音出し確認用テストプリセット (.rdhs) 生成。
 形式: APVTS ValueTree XML, root=<Parameters rdh_version="2.0">, 子=<PARAM id value/>。
-全パラメーターを書き出す(欠けた ID は読み込み時に前の値が残るため)。
+全パラメーターを書き出す(読み込んだ状態に無い ID は既定値に戻るので、プリセットが全ての値を自分で持つようにする)。
 新パラメーターは GUI 未接続のため、ここで値を仕込んで Standalone でロードして鳴らす。
 
 分離のコツ: amp(OSC) を sustain=0/decay 短で減衰させ、FM/Noise の独立 EG を
@@ -62,12 +62,14 @@ for _n in range(1, 7):
     DEFAULTS[f"fm_op{_n}_feedback"] = 0.0
 
 DEFAULTS["perf_auto_reduce"] = 0   # CPU auto reduce: off
+DEFAULTS["mpe_enable"] = 0         # MPE: off
+DEFAULTS["mpe_bend_range"] = 48    # MPE per-note pitch-bend range (semitones)
 
 # Every APVTS parameter is written so that a preset states every value itself
 # (JUCE resets an ID missing from a loaded state to its default; a partial preset
 # would silently depend on those defaults). `RdhRender --list-params` prints the plugin's
 # own list; verify_params.py compares the two.
-EXPECTED_PARAM_COUNT = 211
+EXPECTED_PARAM_COUNT = 213
 assert len(DEFAULTS) == EXPECTED_PARAM_COUNT, f"DEFAULTS has {len(DEFAULTS)} IDs, expected {EXPECTED_PARAM_COUNT}"
 
 # 全テスト共通: OSC を減衰させ、明るいフィルター

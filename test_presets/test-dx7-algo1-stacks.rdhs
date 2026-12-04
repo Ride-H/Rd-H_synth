@@ -212,4 +212,6 @@
   <PARAM id="fm_op5_feedback" value="0.0"/>
   <PARAM id="fm_op6_feedback" value="0.0"/>
   <PARAM id="perf_auto_reduce" value="0.0"/>
+  <PARAM id="mpe_enable" value="0.0"/>
+  <PARAM id="mpe_bend_range" value="48.0"/>
 </Parameters>

@@ -74,6 +74,14 @@ jobs:
       - name: Verify CPU auto reduce (simulated load)
         run: python3 test_presets/verify_autoreduce.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
+      - name: MPE pitch-bend unit test
+        run: |
+          cmake --build build-ci --target RdhMpeTest --parallel 3
+          ./build-ci/RdhMpeTest_artefacts/Release/RdhMpeTest
+
+      - name: Verify MPE (channels, zones, bends, per-note sources)
+        run: python3 test_presets/verify_mpe.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
       - name: Plugin code has no test entry points
         # nm writes to files so that a failing nm stops the step; each file must
         # show a symbol known to be there before its absence check means anything.
@@ -81,11 +89,13 @@ jobs:
           cmake --build build-ci --target RdhSynth --parallel 3
           nm ./build-ci/RdhRender_artefacts/Release/RdhRender > render.syms
           nm "./build-ci/RdhSynth_artefacts/Release/libRd-H Synth_SharedCode.a" > plugin.syms
-          grep -q setSimulatedLoadForTesting render.syms || { echo "renderer symbols not readable"; exit 1; }
           grep -q getAutoReduceStatus plugin.syms || { echo "plugin code symbols not readable"; exit 1; }
-          if grep -q setSimulatedLoadForTesting plugin.syms; then
-            echo "test entry point found in the plugin code"; exit 1
-          fi
+          for s in setSimulatedLoadForTesting setMpeForceSegments traceMpe writeLog; do
+            grep -q "$s" render.syms || { echo "renderer symbols not readable ($s)"; exit 1; }
+            if grep -q "$s" plugin.syms; then
+              echo "test entry point $s found in the plugin code"; exit 1
+            fi
+          done
           echo "plugin code: no test entry points"
 
       - name: Assemble Pages site (UI mockup)

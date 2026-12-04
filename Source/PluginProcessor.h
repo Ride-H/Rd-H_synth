@@ -117,11 +117,31 @@ public:
     };
     AutoReduceStatus getAutoReduceStatus() const noexcept;
 
+    // MPE, read-only for the UI (any thread; single-value atomics, written at
+    // the end of each block). With MPE off the zones show their defaults.
+    struct MpeStatus
+    {
+        bool enabled           = false;
+        int  lowerMembers      = 15, upperMembers = 0;       // 0: zone off
+        int  lowerPerNoteRange = 48, upperPerNoteRange = 48; // effective (RPN 0 or mpe_bend_range)
+        int  lowerMasterRange  = 2,  upperMasterRange  = 2;
+        bool lowerOverride     = false, upperOverride = false; // a member RPN 0 set the per-note range
+        bool mcmReceived       = false;                       // cleared when MPE is switched on
+    };
+    MpeStatus getMpeStatus() const noexcept;
+
    #if RDH_TEST_HOOKS
     // Renderer diagnostics (message thread, not while processing): the auto
     // reduce state, each voice's oversampling ratio and note, and the fades
     // that began or ended since the last call.
     juce::String traceAutoReduce();
+
+    // Renderer diagnostics: the MPE zones and channel table, then each voice's
+    // MPE state (" | v<i> ...").
+    juce::String traceMpe();
+
+    // Test builds: every voice takes the segmented path even with a constant factor (bit-exact check of that path).
+    void setMpeForceSegments (bool on);
 
     // Replaces the measured load of each window (renderer only). A negative
     // value turns it off. The per-stage form returns perStage[s] while stage s
@@ -185,6 +205,7 @@ private:
                            *filterEnvAmount = nullptr;
 
         std::atomic<float>* perfAutoReduce = nullptr;
+        std::atomic<float> *mpeEnable = nullptr, *mpeBendRange = nullptr;
     };
     ParamPtrs pp;
     void resolveParamPtrs();
@@ -203,6 +224,7 @@ private:
     // slot is enabled and filter_env_amount == 0 (zero cost when unused).
     rdh::synth::LFO       lfo[2];
     rdh::synth::ModMatrix modMatrix;
+    rdh::synth::NoteMatrixContext noteCtx;   // per-note evaluation of this block (voices read it)
     juce::RangedAudioParameter* lfoRateParam[2] = {}; // normalized rate → sync division
     float lastNoteVelocity = 0.0f;   // matrix source: last-note velocity (documented limitation)
     float aftertouchVal    = 0.0f;   // channel pressure
@@ -233,6 +255,12 @@ private:
     std::atomic<bool>         arWarning { false }, arOverloaded { false }, arRecoveryStopped { false };
     std::atomic<int>          arStage { 0 }, arActiveVoices { 0 }, arVoiceLimit { NUM_VOICES };
     std::atomic<juce::uint32> arEvents { 0 };
+
+    std::atomic<bool> mpeStEnabled { false }, mpeStLowerOverride { false }, mpeStUpperOverride { false }, mpeStMcm { false };
+    std::atomic<int>  mpeStLowerMembers { 15 }, mpeStUpperMembers { 0 },
+                      mpeStLowerPerNote { 48 }, mpeStUpperPerNote { 48 },
+                      mpeStLowerMaster { 2 }, mpeStUpperMaster { 2 };
+    void publishMpeStatus() noexcept;
 
     void resetAutoReduce() noexcept;
     void beginAutoReduceBlock (bool realtime, bool enabled) noexcept;
