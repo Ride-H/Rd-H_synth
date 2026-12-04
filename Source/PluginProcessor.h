@@ -14,9 +14,20 @@
 #pragma once
 #include <JuceHeader.h>
 #include "be/SynthVoice.h"
+#include "be/RdhSynthesiser.h"
 #include "be/AudioAnalyzer.h"
 #include "be/dsp/LFO.h"
 #include "be/dsp/ModMatrix.h"
+#include "be/AutoReduce.h"
+#include <array>
+
+// The simulated-load entry points exist only for the offline renderer. The
+// plugin targets define the JucePlugin_Build_* macros (to 0 or 1), the
+// renderer does not.
+#if (defined (RDH_TEST_HOOKS) || defined (RDH_ENGINE_PROBES)) \
+    && (defined (JucePlugin_Build_VST3) || defined (JucePlugin_Build_AU) || defined (JucePlugin_Build_Standalone))
+ #error "RDH_TEST_HOOKS / RDH_ENGINE_PROBES must not be defined for a plugin build"
+#endif
 
 //==============================================================================
 class RdhSynthAudioProcessor : public juce::AudioProcessor,
@@ -87,8 +98,38 @@ public:
     juce::AbstractFifo                        spectrumFifo { SPECTRUM_FIFO_SIZE };
     std::array<float, SPECTRUM_FIFO_SIZE>     spectrumFifoBuffer {};
 
-    // CPU usage estimate (updated each processBlock, read by GUI at 30 fps)
+    // CPU usage estimate (updated each processBlock, read by GUI at 30 fps).
+    // Smoothed load of the auto reduce windows, in percent; real-time only.
     std::atomic<float> cpuUsagePercent { 0.0f };
+
+    // CPU auto reduce, read-only for the UI (any thread; single-value atomics).
+    // stage is the stage in effect during the last block (0 = none, up to 4;
+    // a stage with no effect at this sample rate is never used).
+    struct AutoReduceStatus
+    {
+        bool         warning         = false;   // the last window was above 0.8
+        bool         overloaded      = false;   // 10 consecutive warning windows
+        bool         recoveryStopped = false;   // automatic recovery has stopped
+        int          stage           = 0;
+        int          activeVoices    = 0;       // sounding voices, fading ones excluded
+        int          voiceLimit      = 16;
+        juce::uint32 overloadEvents  = 0;
+    };
+    AutoReduceStatus getAutoReduceStatus() const noexcept;
+
+   #if RDH_TEST_HOOKS
+    // Renderer diagnostics (message thread, not while processing): the auto
+    // reduce state, each voice's oversampling ratio and note, and the fades
+    // that began or ended since the last call.
+    juce::String traceAutoReduce();
+
+    // Replaces the measured load of each window (renderer only). A negative
+    // value turns it off. The per-stage form returns perStage[s] while stage s
+    // is applied and takes precedence; nullptr turns it off.
+    // Defined out of line so a plugin binary can be checked for their symbols.
+    void setSimulatedLoadForTesting (double load) noexcept;
+    void setSimulatedLoadByStageForTesting (const double* perStage) noexcept;
+   #endif
 
     //==========================================================================
     // Preset version tagging (for v1.x migration)
@@ -142,6 +183,8 @@ private:
         std::atomic<float> *filterEnvAttack = nullptr, *filterEnvDecay = nullptr,
                            *filterEnvSustain = nullptr, *filterEnvRelease = nullptr,
                            *filterEnvAmount = nullptr;
+
+        std::atomic<float>* perfAutoReduce = nullptr;
     };
     ParamPtrs pp;
     void resolveParamPtrs();
@@ -167,11 +210,40 @@ private:
     bool  modWasActive     = false;  // transition guard: restore FM factors once
     bool  filterPathWasActive = false; // transition guard: legacy coefficient resync
 
-    juce::Synthesiser synth;
+    RdhSynthesiser synth;
 
     // Raw pointer cache — built once in the constructor, avoids dynamic_cast
     // on the audio thread.
     std::vector<RdhSynthVoice*> voiceCache;
+
+    //==========================================================================
+    // CPU auto reduce (audio thread). The whole processBlock is timed; the
+    // stage decided at the end of a block is applied at the start of the next.
+    rdh::synth::OverloadDetector     overloadDetector;
+    rdh::synth::AutoReduceController autoReduce;
+    double        arSampleRate     = 44100.0;
+    double        arSmoothedLoad   = 0.0;
+    std::uint64_t arWindowsSeen    = 0;
+    int           arOsCap          = 4;            // in effect for this block
+    int           arStageThisBlock = 0;
+    int           arCompletedStage = 0;            // last stage reported applied
+    std::uint32_t arLimitFadeMask  = 0;            // voices fading out because the limit was lowered
+    bool          arWasEnabled     = false;        // setting in the previous block
+
+    std::atomic<bool>         arWarning { false }, arOverloaded { false }, arRecoveryStopped { false };
+    std::atomic<int>          arStage { 0 }, arActiveVoices { 0 }, arVoiceLimit { NUM_VOICES };
+    std::atomic<juce::uint32> arEvents { 0 };
+
+    void resetAutoReduce() noexcept;
+    void beginAutoReduceBlock (bool realtime, bool enabled) noexcept;
+    void endAutoReduceBlock (double seconds, int numSamples, bool enabled) noexcept;
+    void renderBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&);
+
+   #if RDH_TEST_HOOKS
+    std::atomic<double>                                   simLoad { -1.0 };
+    std::array<std::atomic<double>, rdh::synth::AutoReduceController::kNumStages> simLoadByStage {};
+    std::atomic<bool>                                     simLoadByStageOn { false };
+   #endif
 
     // Filter coefficient cache (recomputed only when params change)
     double cachedSampleRate    = 44100.0;

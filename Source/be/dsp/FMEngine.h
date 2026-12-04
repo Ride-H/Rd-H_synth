@@ -10,6 +10,8 @@
                a four-time / four-level envelope per operator (RateLevelEG.h)
                instead of the ADSR.
     Anti-aliasing: 4× oversampling at ≤48 kHz, 2× at ≤96 kHz, 1× above.
+    CPU auto reduce may cap the ratio lower; the envelopes then keep running
+    at the ratio the sample rate selects.
     Namespace: rdh::synth.
     
   ==============================================================================
@@ -23,6 +25,14 @@
 #include <array>
 #include <cmath>
 #include <limits>
+
+// Keeps code that runs only under the CPU auto reduce out of the per-sample
+// hot path (see FMEngine::processSampleSlow).
+#if defined (_MSC_VER)
+ #define RDH_NOINLINE __declspec (noinline)
+#else
+ #define RDH_NOINLINE __attribute__ ((noinline))
+#endif
 
 namespace rdh::synth {
 
@@ -92,6 +102,17 @@ public:
         prevOut1 = prevOut2 = 0.0f;
     }
 
+    // Auto reduce: advances the ADSR without using the values, so that it
+    // keeps its time base while fewer oversampled samples are processed.
+    void skipEnvelope (int n) noexcept
+    {
+        for (int i = 0; i < n; ++i)
+            adsr.getNextSample();
+    }
+
+    // Auto reduce: rescales the increment by a power of two (exact).
+    void scalePhaseInc (double f) noexcept { phaseInc *= f; }
+
     void noteOff() { adsr.noteOff(); }
     void reset()   { adsr.reset(); phase = 0.0; prevOut1 = prevOut2 = 0.0f; }
     bool isActive() const { return adsr.isActive(); }
@@ -103,9 +124,16 @@ public:
     float prevAvg() const noexcept { return (prevOut1 + prevOut2) * 0.5f; }
 
     // Unified process: modCycles = phase modulation input in cycles (incl. feedback).
-    float process (float modCycles) noexcept
+    // forcedinline: called per operator per oversampled sample. Left to the
+    // compiler, one more test in FMEngine::processSample's dispatch was
+    // enough to move it out of line in builds without link-time optimisation
+    // (about +9% instructions in a 16-voice FM render with Apple clang).
+    forcedinline float process (float modCycles) noexcept
     {
         const float env = adsr.getNextSample();
+       #ifdef RDH_ENGINE_PROBES
+        probeEnv = env; ++probeCalls;
+       #endif
         const float s   = wtSine (wrap01 (static_cast<float> (phase) + modCycles));
         advancePhase();
         const float o   = s * env * velocity * levelKey;   // = velocity*(level*keyScale): bit-exact
@@ -116,8 +144,11 @@ public:
 
     // process() with the envelope value supplied by the caller; identical
     // arithmetic otherwise.
-    float processWithEnv (float modCycles, float env) noexcept
+    forcedinline float processWithEnv (float modCycles, float env) noexcept
     {
+       #ifdef RDH_ENGINE_PROBES
+        probeEnv = env; ++probeCalls;
+       #endif
         const float s   = wtSine (wrap01 (static_cast<float> (phase) + modCycles));
         advancePhase();
         const float o   = s * env * velocity * levelKey;
@@ -125,6 +156,16 @@ public:
         prevOut1 = o;
         return o;
     }
+
+   #ifdef RDH_ENGINE_PROBES
+    // Engine test only: the envelope value of the last processed sample,
+    // processed samples, phase and increment.
+    float         probeEnv   = 0.0f;
+    std::uint64_t probeCalls = 0;
+    double getPhase()    const noexcept { return phase; }
+    double getPhaseInc() const noexcept { return phaseInc; }
+    void   probeNudge (double d) noexcept { phase += d; }
+   #endif
 
 private:
     void advancePhase() noexcept
@@ -175,18 +216,52 @@ public:
 
     FMEngine() { initPhase1Default(); }
 
+    // The oversampling ratio the sample rate selects.
+    static int naturalOsRatioFor (double sr) noexcept { return (sr <= 50000.0) ? 4 : (sr <= 100000.0) ? 2 : 1; }
+
     void prepare (double baseSR)
     {
         baseSampleRate = baseSR;
-        osRatio = (baseSR <= 50000.0) ? 4 : (baseSR <= 100000.0) ? 2 : 1;
+        naturalOsRatio = naturalOsRatioFor (baseSR);
+        osRatio  = naturalOsRatio;
+        envSteps = 1;
         const double osRate = baseSR * osRatio;
         for (auto& op : ops)
             op.prepare (osRate);
         for (auto& e : rlEg)
             e.prepare (osRate);
+        // A new sample rate must reach the operator ADSRs even when their
+        // times are unchanged: juce::ADSR::setSampleRate does not recompute
+        // its rates, setParameters does.
+        for (auto& c : opCold)
+            c.lastA = c.lastD = c.lastS = c.lastR = -1.0f;
         fadeStep = 1.0f / (RateLevelEG::kGlideSeconds * (float) baseSR);
         settleSwitch();
     }
+
+    // CPU auto reduce (block rate, audio thread): caps the oversampling ratio
+    // (4, 2 or 1). Sounding notes switch at once: every operator's increment
+    // and its modulation base are multiplied by old ratio / new ratio, a
+    // power of two, so the phase advance per base sample is unchanged; the
+    // envelopes keep ticking at the natural rate (envSteps per processed
+    // sample). Notes started later compute their increment at the new rate.
+    void setOsRatioCap (int cap) noexcept
+    {
+        const int c = cap >= 4 ? 4 : cap >= 2 ? 2 : 1;
+        const int r = juce::jmin (naturalOsRatio, c);
+        if (r == osRatio)
+            return;
+        const double f = (double) osRatio / (double) r;
+        for (size_t i = 0; i < (size_t) MAX_OPERATORS; ++i)
+        {
+            ops[i].scalePhaseInc (f);
+            opCold[i].baseInc *= f;
+        }
+        osRatio  = r;
+        envSteps = naturalOsRatio / r;
+    }
+
+    int getOsRatio() const noexcept { return osRatio; }
 
     void noteOn (float vel, float baseHz)
     {
@@ -381,6 +456,12 @@ public:
         buildTopology (id);
     }
 
+   #ifdef RDH_ENGINE_PROBES
+    const FMOperator& probeOperator (int i) const noexcept { return ops[(size_t) i]; }
+    double probeBaseInc (int i) const noexcept { return opCold[(size_t) i].baseInc; }
+    void   probeNudgePhase (int i, double d) noexcept { ops[(size_t) i].probeNudge (d); }
+   #endif
+
 private:
     void buildTopology (int id) noexcept
     {
@@ -424,7 +505,7 @@ public:
     float processSample() noexcept
     {
         if (! enabled) return 0.0f;
-        if (egMode != EgMode::Adsr || switchState != SwitchState::Steady) return processSampleSlow();
+        if (egMode != EgMode::Adsr || switchState != SwitchState::Steady || envSteps != 1) return processSampleSlow();
         float acc = 0.0f;
         for (int k = 0; k < osRatio; ++k)
         {
@@ -461,7 +542,8 @@ public:
              + " adsr=" + adsrStates + " rl=" + rlStates
              + " slow=" + juce::String ((juce::int64) slowSamples)
              + " switch=" + (switchState == SwitchState::Steady ? "steady"
-                            : switchState == SwitchState::FadingOut ? "out" : "in");
+                            : switchState == SwitchState::FadingOut ? "out" : "in")
+             + " os=" + juce::String (osRatio);
     }
 
 private:
@@ -473,10 +555,40 @@ private:
     // feedback at 0 and no loop, the arithmetic is the original one.
     float processSampleSlow() noexcept
     {
+        // Under auto reduce (envSteps > 1) a separate, never inlined copy runs.
+        // With the envelope stepping in this function, the compiler laid out
+        // the voice's hot loop differently: about +7% (original set) and +14%
+        // (DX7 set) instructions with auto reduce off, in link-time-optimised
+        // builds.
+        if (envSteps != 1)
+            return processSampleReduced();
+        return processSampleSlowImpl<false>();
+    }
+
+    RDH_NOINLINE float processSampleReduced() noexcept { return processSampleSlowImpl<true>(); }
+
+    template <bool reduced>
+    float processSampleSlowImpl() noexcept
+    {
         ++slowSamples;
         float acc = 0.0f;
         for (int k = 0; k < osRatio; ++k)
         {
+            // Auto reduce: each envelope advances envSteps samples per
+            // processed sample and the last is used. The envelopes are
+            // independent, so stepping them all before the operator loop gives
+            // each the same sequence as stepping it just before its own sample.
+            if constexpr (reduced)
+                for (int oi = 0; oi < orderCount; ++oi)
+                {
+                    const int op = processOrder[oi];
+                    if (egMode == EgMode::RateLevel)
+                        for (int s = 1; s < envSteps; ++s)
+                            rlEg[(size_t) op].getNextSample();
+                    else
+                        ops[(size_t) op].skipEnvelope (envSteps - 1);
+                }
+
             float out[MAX_OPERATORS] = {};
             for (int oi = 0; oi < orderCount; ++oi)
             {
@@ -643,6 +755,11 @@ private:
     // Multiple feedback (DX7 set). Kept after every member above.
     int feedbackSrc = FB_OP;                     // operator whose output the algorithm's feedback returns
     std::array<float, MAX_OPERATORS> selfFb {};  // each operator's own feedback amount
+
+    // CPU auto reduce. Kept after every member above. osRatio is the ratio
+    // in use; the envelopes and the ADSRs stay prepared at the natural one.
+    int naturalOsRatio = 4;
+    int envSteps       = 1;   // envelope samples per processed sample (natural / current)
 
     static std::array<RateLevelEG::Params, MAX_OPERATORS> makeUnsetParams() noexcept
     {

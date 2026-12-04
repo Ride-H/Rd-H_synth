@@ -116,6 +116,9 @@ target_compile_definitions(RdhRender
         JucePlugin_IsMidiEffect=0
         JucePlugin_WantsMidiInput=1
         JucePlugin_ProducesMidiOutput=1
+        # simulated-load entry points for the auto reduce tests (renderer only;
+        # PluginProcessor.h stops a plugin build that defines it)
+        RDH_TEST_HOOKS=1
 )
 
 target_link_libraries(RdhRender
@@ -133,3 +136,29 @@ target_link_libraries(RdhRender
 add_executable(RdhRateLevelEGTest render/RateLevelEGTest.cpp)
 target_include_directories(RdhRateLevelEGTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source/be/dsp)
 target_compile_features(RdhRateLevelEGTest PRIVATE cxx_std_17)
+
+# ==============================================================================
+# Unit test for the CPU auto reduce logic (plain C++17, no JUCE)
+# ==============================================================================
+add_executable(RdhAutoReduceTest render/AutoReduceTest.cpp)
+target_include_directories(RdhAutoReduceTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source/be)
+target_compile_features(RdhAutoReduceTest PRIVATE cxx_std_17)
+
+# ==============================================================================
+# Engine test for the auto reduce oversampling cap and the sample-rate change
+# fix (FMEngine only). RDH_ENGINE_PROBES exposes envelope values, processed
+# sample counts and phases; PluginProcessor.h stops a plugin build that
+# defines it.
+# ==============================================================================
+juce_add_console_app(RdhEngineTest PRODUCT_NAME "RdhEngineTest")
+juce_generate_juce_header(RdhEngineTest)
+target_sources(RdhEngineTest PRIVATE render/EngineTest.cpp)
+target_include_directories(RdhEngineTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source)
+target_compile_definitions(RdhEngineTest PRIVATE RDH_ENGINE_PROBES=1 JUCE_STANDALONE_APPLICATION=1)
+target_link_libraries(RdhEngineTest
+    PRIVATE
+        juce::juce_audio_basics
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)

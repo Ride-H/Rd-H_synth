@@ -18,6 +18,8 @@
 #include <JuceHeader.h>
 #include "dsp/FMEngine.h"
 #include "dsp/NoiseGenerator.h"
+#include <array>
+#include <vector>
 
 //==============================================================================
 class RdhSynthSound : public juce::SynthesiserSound
@@ -67,6 +69,7 @@ public:
     {
         baseFreqHz      = juce::MidiMessage::getMidiNoteInHertz (midiNote);
         currentVelocity = velocity;
+        fadeLeft        = 0;
 
         for (auto& uniPhases : phase)
             for (auto& p : uniPhases) p = 0.0;
@@ -96,6 +99,7 @@ public:
             filterEnv.reset();
             fmEngine.reset();
             noiseGen.reset();
+            fadeLeft = 0;
             clearCurrentNote();
         }
     }
@@ -109,7 +113,7 @@ public:
     {
         // Voice stays alive while ANY envelope (OSC / FM ops / Noise) is active,
         // so long FM/Noise releases are not cut off (every envelope keeps the voice alive).
-        if (! anyEnvelopeActive()) { clearCurrentNote(); return; }
+        if (! anyEnvelopeActive()) { finishNote (startSample); return; }
 
         const double sr    = getSampleRate();
         const int    numCh = buffer.getNumChannels();
@@ -191,14 +195,32 @@ public:
             const float filtered = iirFilter[0].processSingleSampleRaw (toFilter);
 
             // Noise direct-out bypasses filter
-            const float finalOut = filtered + noiseDirect;
+            float finalOut = filtered + noiseDirect;
+
+            // Auto reduce fade-out: gain (L - j) / L on its j-th sample, then
+            // the voice stops. Voices that are not fading are not multiplied.
+            bool fadeDone = false;
+            if (fadeLeft > 0)
+            {
+                if (fadeLeft == fadeLength)
+                    logFade (true, startSample + i);
+                finalOut *= (float) fadeLeft / (float) fadeLength;
+                fadeDone = (--fadeLeft == 0);
+            }
 
             for (int ch = 0; ch < numCh; ++ch)
                 buffer.addSample (ch, startSample + i, finalOut);
+
+            if (fadeDone)
+            {
+                logFade (false, startSample + i + 1);
+                stopNote (0.0f, false);
+                return;
+            }
         }
 
         if (! anyEnvelopeActive())
-            clearCurrentNote();
+            finishNote (startSample + numSamples);
     }
 
     //==========================================================================
@@ -267,6 +289,8 @@ public:
     // FM setters
     //==========================================================================
     void setFMEnabled        (bool e)  { fmEngine.setEnabled (e); }
+    void setFMOsRatioCap     (int cap) { fmEngine.setOsRatioCap (cap); }
+    int  getFMOsRatio() const noexcept { return fmEngine.getOsRatio(); }
     void setFMOutputLevel    (float l) { fmEngine.setOutputLevel (l); }
     void setFMAlgorithmSet   (rdh::synth::FMEngine::AlgoSet s) { fmEngine.setAlgorithmSet (s); }
     void setFMAlgorithm      (int a)   { fmEngine.setAlgorithm (a); }
@@ -300,10 +324,56 @@ public:
     {
         return juce::String ("playing=") + (getCurrentlyPlayingNote() >= 0 ? "1" : "0")
              + " env=" + (anyEnvelopeActive() ? "1" : "0")
-             + " fm: " + fmEngine.describe();
+             + " fm: " + fmEngine.describe()
+             + " note=" + juce::String (getCurrentlyPlayingNote());
     }
 
+    //==========================================================================
+    // CPU auto reduce: fade this voice out over 5 ms, then stop it (audio
+    // thread). A new note, a hard stop or the envelopes ending clear the fade;
+    // a note-off during the fade starts the release and the fade goes on.
+    void beginFadeOut() noexcept
+    {
+        if (fadeLeft > 0 || getCurrentlyPlayingNote() < 0)
+            return;
+        fadeLength = juce::jmax (1, (int) std::lround (0.005 * getSampleRate()));
+        fadeLeft   = fadeLength;
+    }
+
+    bool isFadingOut()        const noexcept { return fadeLeft > 0; }
+    int  getFadeSamplesLeft() const noexcept { return fadeLeft; }
+
+   #if RDH_TEST_HOOKS
+    // Renderer diagnostics (message thread, between blocks): fades that began
+    // or ended since the last call, with the sample offset within the block.
+    struct FadeEvent { bool start; int offset; };
+    std::vector<FadeEvent> takeFadeEvents()
+    {
+        std::vector<FadeEvent> v (fadeLog.begin(), fadeLog.begin() + fadeLogCount);
+        fadeLogCount = 0;
+        return v;
+    }
+   #endif
+
 private:
+    void finishNote (int offset) noexcept
+    {
+        if (fadeLeft > 0)
+            logFade (false, offset);
+        fadeLeft = 0;
+        clearCurrentNote();
+    }
+
+    void logFade (bool start, int offset) noexcept
+    {
+       #if RDH_TEST_HOOKS
+        if (fadeLogCount < (int) fadeLog.size())
+            fadeLog[(size_t) fadeLogCount++] = { start, offset };
+       #else
+        juce::ignoreUnused (start, offset);
+       #endif
+    }
+
     //==========================================================================
     // Voice is active while any sub-envelope (OSC / FM / Noise) still rings.
     // NB: deliberately NOT named isVoiceActive() — that is a juce::SynthesiserVoice
@@ -369,4 +439,11 @@ private:
 
     rdh::synth::FMEngine       fmEngine;
     rdh::synth::NoiseGenerator noiseGen;
+
+    int fadeLeft   = 0;   // auto reduce fade-out: samples left (0 = not fading)
+    int fadeLength = 1;
+   #if RDH_TEST_HOOKS
+    std::array<FadeEvent, 8> fadeLog {};
+    int fadeLogCount = 0;
+   #endif
 };

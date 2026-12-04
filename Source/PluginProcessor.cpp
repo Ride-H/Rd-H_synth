@@ -141,6 +141,8 @@ void RdhSynthAudioProcessor::resolveParamPtrs()
     pp.filterEnvRelease = p ("filter_env_release");
     pp.filterEnvAmount  = p ("filter_env_amount");
 
+    pp.perfAutoReduce   = p ("perf_auto_reduce");
+
     static const char* lfoFields[6] = { "rate", "depth", "wave", "phase", "sync", "retrig" };
     for (int i = 0; i < 2; ++i)
     {
@@ -500,11 +502,17 @@ RdhSynthAudioProcessor::createParameterLayout()
             pid ("fm_op" + juce::String (o) + "_feedback"), "OP" + juce::String (o) + " Feedback",
             juce::NormalisableRange<float> (0.0f, 1.0f, 0.001f), 0.0f));
 
+    // ======== CPU auto reduce (numeric ID 955) ========
+    // Off by default. When on, an overloaded processor lowers the FM
+    // oversampling ratio and then the voice limit, and recovers when the load
+    // stays low. Never applied while the host renders offline.
+    layout.add (std::make_unique<juce::AudioParameterBool> (pid ("perf_auto_reduce"), "CPU Auto Reduce", false));
+
     return layout;
 }
 
 //==============================================================================
-void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int /*samplesPerBlock*/)
+void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
     cachedSampleRate = sampleRate;
     synth.setCurrentPlaybackSampleRate (sampleRate);
@@ -521,9 +529,20 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int /*samplesPerB
                             sampleRate, cachedCutoff, cachedResonance);
     for (auto* v : voiceCache) // no dynamic_cast
         v->setFilterCoefficients (coeffs);
+
+    arSampleRate = sampleRate;
+    overloadDetector.prepare (sampleRate, rdh::synth::OverloadDetector::windowSamplesFor (sampleRate, samplesPerBlock));
+    autoReduce.prepare (sampleRate, rdh::synth::FMEngine::naturalOsRatioFor (sampleRate));
+    arSmoothedLoad = 0.0;
+    arWindowsSeen  = 0;
+    cpuUsagePercent.store (0.0f);
+    resetAutoReduce();
 }
 
-void RdhSynthAudioProcessor::releaseResources() {}
+void RdhSynthAudioProcessor::releaseResources()
+{
+    resetAutoReduce();
+}
 
 #ifndef JucePlugin_PreferredChannelConfigurations
 bool RdhSynthAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
@@ -547,6 +566,23 @@ bool RdhSynthAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts)
 //==============================================================================
 void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                                             juce::MidiBuffer& midiMessages)
+{
+    // The load is measured over the whole call, including the auto reduce
+    // bookkeeping at its start.
+    const bool   realtime = ! isNonRealtime();
+    const bool   enabled  = *pp.perfAutoReduce > 0.5f;
+    const double t0       = realtime ? juce::Time::getMillisecondCounterHiRes() : 0.0;
+
+    beginAutoReduceBlock (realtime, enabled);
+    renderBlock (buffer, midiMessages);
+
+    if (realtime)
+        endAutoReduceBlock ((juce::Time::getMillisecondCounterHiRes() - t0) * 1.0e-3,
+                            buffer.getNumSamples(), enabled);
+}
+
+void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
+                                           juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
     buffer.clear();
@@ -772,6 +808,7 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
         if (modActive || modWasActive)   // ...WasActive: restore factors to 1 once
             v->setFMPitchRatioFactors (pitchFactor, ratioFactor);
 
+        v->setFMOsRatioCap     (arOsCap);   // auto reduce: no-op at stage 0
         v->setFMEnabled        (fmEnable);
         v->setFMOutputLevel    (fmOutLevel);
         v->setFMAlgorithmSet   (fmSet);
@@ -796,6 +833,7 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     modWasActive = modActive;
 
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
+    arActiveVoices.store (synth.countSoundingVoices(), std::memory_order_relaxed);
 
     // Smoothed gain ramp instead of an instantaneous applyGain.
     volumeSmoothed.setTargetValue (volumeEff); // == volume when matrix off
@@ -804,6 +842,157 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
     // Push to spectrum FIFO (lock-free, batched)
     pushSamplesToSpectrumFifo (buffer.getReadPointer (0), buffer.getNumSamples());
 }
+
+//==============================================================================
+// CPU auto reduce
+//==============================================================================
+RdhSynthAudioProcessor::AutoReduceStatus RdhSynthAudioProcessor::getAutoReduceStatus() const noexcept
+{
+    AutoReduceStatus s;
+    s.warning         = arWarning.load (std::memory_order_relaxed);
+    s.overloaded      = arOverloaded.load (std::memory_order_relaxed);
+    s.recoveryStopped = arRecoveryStopped.load (std::memory_order_relaxed);
+    s.stage           = arStage.load (std::memory_order_relaxed);
+    s.activeVoices    = arActiveVoices.load (std::memory_order_relaxed);
+    s.voiceLimit      = arVoiceLimit.load (std::memory_order_relaxed);
+    s.overloadEvents  = arEvents.load (std::memory_order_relaxed);
+    return s;
+}
+
+// Stage 0 with nothing pending and the back-off forgotten. The voices take
+// the full ratio and voice limit at the start of the next block.
+void RdhSynthAudioProcessor::resetAutoReduce() noexcept
+{
+    autoReduce.reset();
+    overloadDetector.reset();
+    arLimitFadeMask  = 0;
+    arCompletedStage = 0;
+    arStageThisBlock = 0;
+    arOsCap          = autoReduce.effective().osCap;
+    arStage.store (0, std::memory_order_relaxed);
+    arRecoveryStopped.store (false, std::memory_order_relaxed);
+    arWarning.store (false, std::memory_order_relaxed);
+    arOverloaded.store (false, std::memory_order_relaxed);
+    arVoiceLimit.store (NUM_VOICES, std::memory_order_relaxed);
+}
+
+// Block start: offline or disabled means stage 0; then the stage in effect is
+// applied (oversampling cap in renderBlock's voice loop, voice limit here) and
+// a pending stage is reported applied once nothing it started is still fading.
+void RdhSynthAudioProcessor::beginAutoReduceBlock (bool realtime, bool enabled) noexcept
+{
+    if (! realtime)
+    {
+        if (! autoReduce.isAtRest() || arWarning.load (std::memory_order_relaxed)
+            || arOverloaded.load (std::memory_order_relaxed))
+            resetAutoReduce();
+    }
+    else if (! enabled && ! autoReduce.isAtRest())
+    {
+        autoReduce.reset();
+        overloadDetector.clear();
+        arLimitFadeMask  = 0;
+        arCompletedStage = 0;
+    }
+    // Turned on: count afresh, so that an overload that began while the setting
+    // was off raises its event 10 windows later (the event only comes on
+    // entering the overloaded state).
+    if (realtime && enabled && ! arWasEnabled)
+        overloadDetector.clear();
+    arWasEnabled = enabled;
+
+    const auto cfg = autoReduce.effective();
+    arOsCap          = cfg.osCap;
+    arStageThisBlock = autoReduce.getStage();
+    arLimitFadeMask |= synth.setVoiceLimit (cfg.voiceLimit);
+
+    if (autoReduce.isPending())
+    {
+        bool fading = false;
+        for (size_t i = 0; i < voiceCache.size(); ++i)
+            if ((arLimitFadeMask >> i) & 1u)
+                fading = fading || voiceCache[i]->isFadingOut();
+        if (! fading)
+        {
+            autoReduce.markApplied();
+            overloadDetector.clear();
+            arLimitFadeMask  = 0;
+            arCompletedStage = autoReduce.getStage();
+        }
+    }
+
+    arStage.store (arStageThisBlock, std::memory_order_relaxed);
+    arVoiceLimit.store (cfg.voiceLimit, std::memory_order_relaxed);
+    arRecoveryStopped.store (autoReduce.isRecoveryStopped(), std::memory_order_relaxed);
+}
+
+void RdhSynthAudioProcessor::endAutoReduceBlock (double seconds, int numSamples, bool enabled) noexcept
+{
+   #if RDH_TEST_HOOKS
+    {
+        double sim = simLoad.load (std::memory_order_relaxed);
+        if (simLoadByStageOn.load (std::memory_order_relaxed))
+            sim = simLoadByStage[(size_t) arCompletedStage].load (std::memory_order_relaxed);
+        if (sim >= 0.0)
+            seconds = sim * (double) numSamples / arSampleRate;
+    }
+   #endif
+
+    const bool event = overloadDetector.addCall (seconds, numSamples);
+    if (event)
+        arEvents.fetch_add (1, std::memory_order_relaxed);
+
+    if (enabled)
+        autoReduce.onBlockEnd (numSamples, event, overloadDetector.getLowLoadSamples());
+
+    if (overloadDetector.getWindowCount() != arWindowsSeen)
+    {
+        arWindowsSeen  = overloadDetector.getWindowCount();
+        arSmoothedLoad = 0.8 * arSmoothedLoad + 0.2 * overloadDetector.getLastLoad();
+        cpuUsagePercent.store ((float) (100.0 * arSmoothedLoad), std::memory_order_relaxed);
+    }
+    arWarning.store (overloadDetector.isWarning(), std::memory_order_relaxed);
+    arOverloaded.store (overloadDetector.isOverloaded(), std::memory_order_relaxed);
+    arRecoveryStopped.store (autoReduce.isRecoveryStopped(), std::memory_order_relaxed);
+}
+
+#if RDH_TEST_HOOKS
+void RdhSynthAudioProcessor::setSimulatedLoadForTesting (double load) noexcept
+{
+    simLoad.store (load);
+}
+
+void RdhSynthAudioProcessor::setSimulatedLoadByStageForTesting (const double* perStage) noexcept
+{
+    if (perStage != nullptr)
+        for (size_t s = 0; s < simLoadByStage.size(); ++s)
+            simLoadByStage[s].store (perStage[s]);
+    simLoadByStageOn.store (perStage != nullptr);
+}
+
+juce::String RdhSynthAudioProcessor::traceAutoReduce()
+{
+    const auto s = getAutoReduceStatus();
+    juce::String os, notes, fades;
+    for (size_t i = 0; i < voiceCache.size(); ++i)
+    {
+        auto* v = voiceCache[i];
+        os << v->getFMOsRatio();
+        notes << (i ? "," : "") << v->getCurrentlyPlayingNote();
+        for (const auto& f : v->takeFadeEvents())
+            fades << " fade" << (f.start ? "start" : "end") << "=v" << (int) i << "@" << f.offset;
+    }
+    return juce::String ("stage=") + juce::String (s.stage)
+         + " pend=" + (autoReduce.isPending() ? "1" : "0")
+         + " warn=" + (s.warning ? "1" : "0")
+         + " over=" + (s.overloaded ? "1" : "0")
+         + " events=" + juce::String ((int) s.overloadEvents)
+         + " stopped=" + (s.recoveryStopped ? "1" : "0")
+         + " voices=" + juce::String (s.activeVoices)
+         + " limit=" + juce::String (s.voiceLimit)
+         + " os=" + os + " notes=" + notes + fades;
+}
+#endif
 
 //==============================================================================
 void RdhSynthAudioProcessor::pushSamplesToSpectrumFifo (const float* data,
