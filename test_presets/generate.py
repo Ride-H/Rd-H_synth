@@ -61,11 +61,13 @@ for _n in range(1, 7):
 for _n in range(1, 7):
     DEFAULTS[f"fm_op{_n}_feedback"] = 0.0
 
-# Every APVTS parameter is written: JUCE's replaceState keeps the current value
-# of any ID missing from the file, so a partial preset would inherit values from
-# whatever was loaded before it. `RdhRender --list-params` prints the plugin's
+DEFAULTS["perf_auto_reduce"] = 0   # CPU auto reduce: off
+
+# Every APVTS parameter is written so that a preset states every value itself
+# (JUCE resets an ID missing from a loaded state to its default; a partial preset
+# would silently depend on those defaults). `RdhRender --list-params` prints the plugin's
 # own list; verify_params.py compares the two.
-EXPECTED_PARAM_COUNT = 210
+EXPECTED_PARAM_COUNT = 211
 assert len(DEFAULTS) == EXPECTED_PARAM_COUNT, f"DEFAULTS has {len(DEFAULTS)} IDs, expected {EXPECTED_PARAM_COUNT}"
 
 # 全テスト共通: OSC を減衰させ、明るいフィルター

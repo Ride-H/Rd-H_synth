@@ -65,6 +65,29 @@ jobs:
           cmake --build build-ci --target RdhRateLevelEGTest --parallel 3
           ./build-ci/RdhRateLevelEGTest
 
+      - name: CPU auto reduce unit and engine tests
+        run: |
+          cmake --build build-ci --target RdhAutoReduceTest RdhEngineTest --parallel 3
+          ./build-ci/RdhAutoReduceTest
+          ./build-ci/RdhEngineTest_artefacts/Release/RdhEngineTest
+
+      - name: Verify CPU auto reduce (simulated load)
+        run: python3 test_presets/verify_autoreduce.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
+      - name: Plugin code has no test entry points
+        # nm writes to files so that a failing nm stops the step; each file must
+        # show a symbol known to be there before its absence check means anything.
+        run: |
+          cmake --build build-ci --target RdhSynth --parallel 3
+          nm ./build-ci/RdhRender_artefacts/Release/RdhRender > render.syms
+          nm "./build-ci/RdhSynth_artefacts/Release/libRd-H Synth_SharedCode.a" > plugin.syms
+          grep -q setSimulatedLoadForTesting render.syms || { echo "renderer symbols not readable"; exit 1; }
+          grep -q getAutoReduceStatus plugin.syms || { echo "plugin code symbols not readable"; exit 1; }
+          if grep -q setSimulatedLoadForTesting plugin.syms; then
+            echo "test entry point found in the plugin code"; exit 1
+          fi
+          echo "plugin code: no test entry points"
+
       - name: Assemble Pages site (UI mockup)
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |

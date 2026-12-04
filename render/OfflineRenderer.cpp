@@ -49,6 +49,26 @@
                          floor(frac * length), set one parameter (real value)
                          or the state property fmAlgoSchema ("-" removes it).
                          Nothing else is reloaded. Resolution is one block.
+                         Special ids (auto reduce tests):
+                           simLoad <v>            simulated load of every window
+                                                  (negative: off)
+                           simLoadByStage <v0,..,v4>  load while stage s is
+                                                  applied (takes precedence)
+                           reprepare -            prepareToPlay again at the
+                                                  same sample rate and block size
+    --realtime         : render as a real-time host would. By default the
+                         renderer tells the processor it renders offline
+                         (setNonRealtime), where auto reduce never acts. With
+                         --realtime the simulated load starts at 0, so the
+                         machine's own load never reaches the detector.
+    --trace-stage      : after every block print "TRACE b=<block> pos=<sample>"
+                         and the auto reduce state, each voice's oversampling
+                         ratio and note, and fades that began / ended
+                         (fadestart=v<voice>@<offset in the block>).
+    --midi <frac> noteon|noteoff <note> <vel> / --midi <frac> cc <num> <value>
+                       : (repeatable) one MIDI event on channel 1 at sample
+                         floor(frac * length). Without --notes the default
+                         chord is not played.
   ==============================================================================
 */
 
@@ -78,8 +98,8 @@ namespace
     // Load a plain-XML .rdhs/.mss2 into the processor's APVTS, faithfully
     // mirroring PresetManager::loadPresetDialog / setStateInformation:
     //   replaceState(tree)  +  (no rdh_version → force FM/Noise OFF, as the plugin does for v1.x presets).
-    // New Phase-2 IDs absent from the tree resolve to whatever the parameter
-    // currently holds (JUCE replaceState semantics) — fresh proc = defaults.
+    // IDs absent from the tree go back to their defaults: JUCE adds a child for
+    // each missing ID, and a child without a value takes the default.
     bool loadPreset (RdhSynthAudioProcessor& proc, const juce::File& file)
     {
         std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (file));
@@ -106,7 +126,7 @@ namespace
                                 "fm_op3_level", "fm_op4_level",
                                 "fm_op5_level", "fm_op6_level",
                                 "noise_enable", "noise_type",
-                                "waveType", "attack" })
+                                "waveType", "attack", "perf_auto_reduce" })
             std::cout << "PARAM " << id << "="
                       << *proc.apvts.getRawParameterValue (id) << "\n";
         std::cout << "STATE fmAlgoSchema="
@@ -162,8 +182,43 @@ namespace
 
     // Applies one --event. Parameters take a real (denormalised) value, the
     // schema property a string; "-" removes the property.
-    bool applyEvent (RdhSynthAudioProcessor& proc, const ParamEvent& e)
+    bool isSpecialEventId (const juce::String& id)
     {
+        return id == "simLoad" || id == "simLoadByStage" || id == "reprepare";
+    }
+
+    bool applyEvent (RdhSynthAudioProcessor& proc, const ParamEvent& e, double sr, int block)
+    {
+        if (e.id == "reprepare")
+        {
+            proc.prepareToPlay (sr, block);
+            return true;
+        }
+        if (e.id == "simLoad" || e.id == "simLoadByStage")
+        {
+           #if RDH_TEST_HOOKS
+            if (e.id == "simLoad")
+            {
+                proc.setSimulatedLoadForTesting (e.value.getDoubleValue());
+                return true;
+            }
+            juce::StringArray parts;
+            parts.addTokens (e.value, ",", {});
+            if (parts.size() != rdh::synth::AutoReduceController::kNumStages)
+            {
+                std::cerr << "--event simLoadByStage needs 5 comma-separated values\n";
+                return false;
+            }
+            double v[rdh::synth::AutoReduceController::kNumStages];
+            for (int s = 0; s < parts.size(); ++s)
+                v[s] = parts[s].getDoubleValue();
+            proc.setSimulatedLoadByStageForTesting (v);
+            return true;
+           #else
+            std::cerr << "--event " << e.id << ": this build has no test hooks\n";
+            return false;
+           #endif
+        }
         if (e.id == RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY)
         {
             if (e.value == "-")
@@ -233,6 +288,8 @@ int main (int argc, char* argv[])
     const int    block = juce::jlimit (16, 8192, getIntArg  (args, "--block", 512));
     const int    poly  = juce::jlimit (1, 16,    getIntArg  (args, "--poly",  1)); // polyphonic chord
     const bool   bench = args.containsOption ("--bench");                          // CPU benchmark timing
+    const bool   realtime = args.containsOption ("--realtime");
+    const bool   trace    = args.containsOption ("--trace-stage");
 
     if (! presetFile.existsAsFile())
     {
@@ -245,7 +302,12 @@ int main (int argc, char* argv[])
     // prepareToPlay first so the sample rate is set before the preset load
     // fires parameter updates (ADSR::setParameters asserts sampleRate > 0).
     proc.setPlayConfigDetails (0, 2, sr, block);
+    proc.setNonRealtime (! realtime);
     proc.prepareToPlay (sr, block);
+   #if RDH_TEST_HOOKS
+    if (realtime)
+        proc.setSimulatedLoadForTesting (0.0);
+   #endif
 
     // --preload: load a preset first (running-plugin sequence, compatibility check).
     const int   plIdx    = args.indexOfOption ("--preload");
@@ -353,7 +415,8 @@ int main (int argc, char* argv[])
                 return 1;
             }
             if (proc.apvts.getParameter (args[i + 2].text) == nullptr
-                && args[i + 2].text != RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY)
+                && args[i + 2].text != RdhSynthAudioProcessor::FM_ALGO_SCHEMA_KEY
+                && ! isSpecialEventId (args[i + 2].text))
             {
                 std::cerr << "--event: unknown parameter " << args[i + 2].text << "\n";
                 return 1;
@@ -366,6 +429,35 @@ int main (int argc, char* argv[])
                       [] (const ParamEvent& a, const ParamEvent& b) { return a.sample < b.sample; });
     size_t nextParamEvent = 0;
 
+    // --midi: single MIDI events at exact sample positions.
+    struct MidiEvent { int sample; juce::MidiMessage msg; };
+    std::vector<MidiEvent> midiEvents;
+    for (int i = 0; i < args.size(); ++i)
+        if (args[i] == "--midi")
+        {
+            if (i + 4 >= args.size()) { std::cerr << "--midi needs <frac> <kind> <a> <b>\n"; return 1; }
+            const auto   fracText = args[i + 1].text.trim();
+            const double frac     = fracText.getDoubleValue();
+            if (fracText.isEmpty() || ! fracText.containsOnly ("0123456789.") || frac < 0.0 || frac >= 1.0)
+            {
+                std::cerr << "--midi: position must be a number in [0, 1), got \"" << fracText << "\"\n";
+                return 1;
+            }
+            const auto kind = args[i + 2].text;
+            const int  a    = juce::jlimit (0, 127, args[i + 3].text.getIntValue());
+            const int  b    = juce::jlimit (0, 127, args[i + 4].text.getIntValue());
+            juce::MidiMessage m;
+            if      (kind == "noteon")  m = juce::MidiMessage::noteOn  (1, a, (juce::uint8) juce::jmax (1, b));
+            else if (kind == "noteoff") m = juce::MidiMessage::noteOff (1, a);
+            else if (kind == "cc")      m = juce::MidiMessage::controllerEvent (1, a, b);
+            else { std::cerr << "--midi: kind must be noteon, noteoff or cc\n"; return 1; }
+            midiEvents.push_back ({ (int) std::floor (frac * totalSamples), m });
+            i += 4;
+        }
+    std::stable_sort (midiEvents.begin(), midiEvents.end(),
+                      [] (const MidiEvent& a, const MidiEvent& b) { return a.sample < b.sample; });
+    const bool chord = ! staggered && midiEvents.empty();
+
     // --midload: swap presets between blocks, as a host or the preset dialog would.
     juce::File midFile;
     if (const int i = args.indexOfOption ("--midload"); i >= 0 && i + 1 < args.size())
@@ -375,6 +467,7 @@ int main (int argc, char* argv[])
     bool midLoaded = false, reloaded = false;
 
     int  pos = 0;
+    int  blockIndex = 0;
     bool noteOnSent = false, noteOffSent = false;
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -397,7 +490,7 @@ int main (int argc, char* argv[])
         }
 
         while (nextParamEvent < paramEvents.size() && paramEvents[nextParamEvent].sample < pos + n)
-            if (! applyEvent (proc, paramEvents[nextParamEvent++]))
+            if (! applyEvent (proc, paramEvents[nextParamEvent++], sr, block))
                 return 1;
 
         juce::AudioBuffer<float> buf (2, n);
@@ -412,7 +505,10 @@ int main (int argc, char* argv[])
                                         : juce::MidiMessage::noteOff (1, e.note),
                                    e.sample - pos);
         }
-        else
+        for (const auto& e : midiEvents)
+            if (e.sample >= pos && e.sample < pos + n)
+                midi.addEvent (e.msg, e.sample - pos);
+        if (chord)
         {
             if (! noteOnSent)
             {
@@ -431,12 +527,21 @@ int main (int argc, char* argv[])
 
         proc.processBlock (buf, midi);
 
+       #if RDH_TEST_HOOKS
+        if (trace)
+            std::cout << "TRACE b=" << blockIndex << " pos=" << pos << " " << proc.traceAutoReduce() << "\n";
+       #endif
+        ++blockIndex;
+
         for (int ch = 0; ch < 2; ++ch)
             out.copyFrom (ch, pos, buf, ch, 0, n);
 
         pos += n;
     }
     const auto t1 = std::chrono::steady_clock::now();
+
+    // Taken before releaseResources(), which returns auto reduce to stage 0.
+    const auto voiceLines = proc.describeVoices();
 
     proc.releaseResources();
 
@@ -453,7 +558,7 @@ int main (int argc, char* argv[])
     }
 
     if (args.containsOption ("--dump-voices"))
-        for (const auto& line : proc.describeVoices())
+        for (const auto& line : voiceLines)
             std::cout << line << "\n";
 
     if (const int i = args.indexOfOption ("--raw-f32"); i >= 0 && i + 1 < args.size())
