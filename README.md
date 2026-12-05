@@ -16,6 +16,7 @@ A polyphonic software synthesizer plugin with FM synthesis, colored noise, and a
 - **FM エンジン** — 4 オペレーター・4 アルゴリズム・OP フィードバック・キースケーリング・OP 毎の独立 ADSR・オーバーサンプリング
   - **DX7 アルゴリズム集合（エンジンのみ・UI 未対応）** — 6 オペレーター・DX7 の 32 アルゴリズム・オペレーター毎の 4 時間 + 4 レベルのエンベロープ・オペレーター毎のフィードバック（アルゴリズム 4・6 は複数オペレーターにまたがるループ）。プリセット単位で切り替え、既存プリセットの音は変わりません（[詳細](guide/architecture.md#fm-アルゴリズム集合)）
   - **CPU 自動軽減（エンジンのみ・UI 未対応・既定はオフ）** — 処理が重くなると FM のオーバーサンプリング比、次に同時発音数を段階的に下げ、負荷が下がると戻します。書き出しでは働かず、オフのときの音は変わりません（サンプルレートを変えない限り。[詳細](guide/architecture.md#cpu-自動軽減cpu-auto-reduce)）
+- **MPE（エンジンのみ・設定画面は未対応・既定はオフ）** — パラメーター "MPE" をオンにすると、MPE のゾーン（MCM）に従い、メンバーチャンネルのピッチベンド（既定 ±48 半音・RPN 0 で変更）・プレッシャー・CC74 をそのノートだけに効かせます。Mod Matrix のソースに Note Pressure・Note Slide を追加し、内蔵プリセット "MPE Expressive" で試せます。オフのときの音は変わりません（[詳細](guide/architecture.md#mpemidi-polyphonic-expression)）
 - **ノイズ** — White / Pink / Brown（独立エンベロープ・Filter Send / Direct Out の 2 経路）
 - **フィルター** — IIR ローパス（Cutoff / Resonance）
 - **AI マッチ** — オーディオファイル（WAV/AIFF/FLAC）を解析して音色パラメーターに反映するワークフロー

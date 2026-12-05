@@ -32,6 +32,20 @@ public:
     static const juce::StringArray& getBuiltinPresetNames();
     void loadBuiltinPreset (int index);
 
+    // A user preset keeps the current MPE settings (mpe_enable 956,
+    // mpe_bend_range 957): the tree's values are replaced by the current ones
+    // (added if missing) before it goes to replaceState, so they never change
+    // and the audio thread never sees another value. Shared by the preset
+    // dialog and the offline renderer. Host project loads
+    // (setStateInformation) keep the saved values instead.
+    static void keepMpeSettings (const juce::AudioProcessorValueTreeState& apvts, juce::ValueTree& tree);
+
+   #if RDH_TEST_HOOKS
+    // Renderer diagnostics: when set, every parameter a built-in preset
+    // writes is appended here in order.
+    static inline juce::StringArray* writeLog = nullptr;
+   #endif
+
     void savePresetDialog();
     void loadPresetDialog();
 
@@ -47,6 +61,8 @@ private:
     std::shared_ptr<bool> alive { std::make_shared<bool> (true) };
 
     void applyParam (const juce::StringRef& id, float rawVal);
+    void applyDefault (const juce::String& id);
+    void writeSlots (int index);
     void applyMigration();         // forces FM/Noise off for v1.x presets
     juce::File getDefaultDirectory() const;
     static void writeBackup (const juce::File& file);
@@ -60,7 +76,7 @@ inline PresetManager::PresetManager (juce::AudioProcessorValueTreeState& a)
 inline const juce::StringArray& PresetManager::getBuiltinPresetNames()
 {
     static const juce::StringArray names {
-        "Default Lead", "Soft Pad", "Deep Bass", "Pluck", "Bright Lead"
+        "Default Lead", "Soft Pad", "Deep Bass", "Pluck", "Bright Lead", "MPE Expressive"
     };
     return names;
 }
@@ -74,8 +90,79 @@ inline juce::String PresetManager::getBuiltinPresetName (int i)
 //==============================================================================
 inline void PresetManager::applyParam (const juce::StringRef& id, float rawVal)
 {
+   #if RDH_TEST_HOOKS
+    if (writeLog != nullptr)
+        writeLog->add (juce::String (id) + "=" + juce::String (rawVal));
+   #endif
     if (auto* p = apvts.getParameter (id))
         p->setValueNotifyingHost (p->convertTo0to1 (rawVal));
+}
+
+inline void PresetManager::applyDefault (const juce::String& id)
+{
+   #if RDH_TEST_HOOKS
+    if (writeLog != nullptr)
+        writeLog->add (id + "=default");
+   #endif
+    if (auto* p = apvts.getParameter (id))
+        p->setValueNotifyingHost (p->getDefaultValue());
+}
+
+// Every built-in writes all 16 Mod Matrix slots: per slot the
+// enable goes to 0 first, then the other fields, then the enable, so no
+// half-written combination modulates. Only "MPE Expressive" (5) sets slots.
+inline void PresetManager::writeSlots (int index)
+{
+    struct SlotValues { float source, dest, amount, curve, enable; };
+    for (int s = 0; s < 16; ++s)
+    {
+        const juce::String id = "mod_slot" + juce::String (s) + "_";
+        applyParam (id + "enable", 0.0f);
+        const bool mpeSlot = index == 5 && s < 2;
+        if (mpeSlot)
+        {
+            // slot 0: Note Pressure -> Master Volume +0.8 (0.2 at pressure 0, 1.0 at full)
+            // slot 1: Note Slide -> Filter Cutoff +0.5
+            const SlotValues v = s == 0 ? SlotValues { 5.0f, 4.0f, 0.8f, 0.0f, 1.0f }
+                                        : SlotValues { 6.0f, 1.0f, 0.5f, 0.0f, 1.0f };
+            applyParam (id + "source", v.source);
+            applyParam (id + "dest",   v.dest);
+            applyParam (id + "amount", v.amount);
+            applyParam (id + "curve",  v.curve);
+            applyParam (id + "enable", v.enable);
+        }
+        else
+        {
+            for (const char* field : { "source", "dest", "amount", "curve" })
+                applyDefault (id + field);
+            applyDefault (id + "enable");
+        }
+    }
+}
+
+inline void PresetManager::keepMpeSettings (const juce::AudioProcessorValueTreeState& apvts, juce::ValueTree& tree)
+{
+    for (const char* id : { "mpe_enable", "mpe_bend_range" })
+    {
+        const auto* p = apvts.getParameter (id);
+        if (p == nullptr)
+            continue;
+        const auto current = p->convertFrom0to1 (p->getValue());
+        bool found = false;
+        for (auto child : tree)   // every child with the id: JUCE applies them all, the last one wins
+            if (child.getProperty ("id").toString() == id)
+            {
+                child.setProperty ("value", current, nullptr);
+                found = true;
+            }
+        if (! found)
+        {
+            juce::ValueTree child ("PARAM");
+            child.setProperty ("id", id, nullptr);
+            child.setProperty ("value", current, nullptr);
+            tree.appendChild (child, nullptr);
+        }
+    }
 }
 
 // B-2: shared migration logic, used by both loadPresetDialog and as a pattern
@@ -93,6 +180,9 @@ inline void PresetManager::applyMigration()
 
 inline void PresetManager::loadBuiltinPreset (int index)
 {
+    // "MPE Expressive" (5) is "Default Lead" plus two Mod Matrix slots. No
+    // built-in touches mpe_enable / mpe_bend_range.
+    const bool known = index >= 0 && index < getNumBuiltinPresets();
     // Force FM/Noise disabled for all built-in v1.x-style presets
     applyParam ("fm_enable",    0.0f);
     applyParam ("noise_enable", 0.0f);
@@ -101,9 +191,9 @@ inline void PresetManager::loadBuiltinPreset (int index)
     // previously loaded preset may have left on the state.
     apvts.state.removeProperty ("fmAlgoSchema", nullptr);
 
-    switch (index)
+    switch (index == 5 ? 0 : index)
     {
-        case 0: // Default Lead
+        case 0: // Default Lead (and MPE Expressive)
             applyParam ("waveType", 1.f);   applyParam ("attack",  0.005f);
             applyParam ("decay",    0.2f);  applyParam ("sustain", 0.6f);
             applyParam ("release",  0.3f);  applyParam ("filterCutoff",    8000.f);
@@ -150,6 +240,9 @@ inline void PresetManager::loadBuiltinPreset (int index)
 
         default: break;
     }
+
+    if (known)
+        writeSlots (index);
 }
 
 //==============================================================================
@@ -234,6 +327,7 @@ inline void PresetManager::loadPresetDialog()
 
             auto tree = juce::ValueTree::fromXml (*xml);
             const bool hasVersionTag = tree.hasProperty ("rdh_version"); // B-2
+            keepMpeSettings (apvts, tree);
             apvts.replaceState (tree);
 
             // B-2: same migration as PluginProcessor::setStateInformation —

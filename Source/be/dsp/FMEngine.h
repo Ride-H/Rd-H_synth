@@ -348,6 +348,15 @@ public:
         }
     }
 
+    // One operator's level only (a voice's own Mod Matrix result, block-rate):
+    // as the level of setOperatorParams, also used by the next noteOn.
+    void setOperatorLevel (int idx, float level) noexcept
+    {
+        if (idx < 0 || idx >= MAX_OPERATORS) return;
+        opCold[(size_t) idx].params.level = level;
+        ops[(size_t) idx].setLevel (level);
+    }
+
     // DX7 set only (block-rate): completes the operator's four-time /
     // four-level envelope from OperatorParams (attack, decay, sustain,
     // release) plus the four extra values. Pushed to the envelope only when

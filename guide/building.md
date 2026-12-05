@@ -42,9 +42,11 @@ cmake --build build --target RdhRender --parallel
     [--note N] [--secs S] [--sr SR] [--vel V] [--poly P] [--bench] \
     [--preload <preset>] [--midload <preset>] [--dump-params] [--state-check] \
     [--raw-f32 <path>] [--notes N --stagger S [--hold H]] [--event <frac> <id> <value>] [--dump-voices] \
-    [--midi <frac> noteon|noteoff <note> <vel>] [--midi <frac> cc <num> <value>] [--realtime] [--trace-stage]
+    [--midi <frac> noteon|noteoff <note> <vel>] [--midi <frac> cc <num> <value>] [--realtime] [--trace-stage] \
+    [--midi2 <pos> <ch> <kind> <a> <b>] [--rpn|--nrpn <pos> <ch> <number> <msb> <lsb|->] [--pb-sweep <every> <first-ch> <last-ch>] \
+    [--set <id> <value>] [--builtin <n>] [--trace-mpe] [--force-segments] [--count-alloc] [--trace-builtin]
 ./build/RdhRender_artefacts/Release/RdhRender --dump-dx7      # DX7 アルゴリズム表（接続・キャリア・フィードバックの入口と出口）を出力
-./build/RdhRender_artefacts/Release/RdhRender --list-params   # 全パラメーターの ID・既定値・バージョンヒント
+./build/RdhRender_artefacts/Release/RdhRender --list-params   # 全パラメーターの ID・既定値・バージョンヒント、選択肢の名前、MPE 対応の名乗り
 ```
 
 | オプション | 内容 |
@@ -58,6 +60,16 @@ cmake --build build --target RdhRender --parallel
 | `--trace-stage` | ブロックごとに CPU 自動軽減の状態（段・警告・過負荷・回復の停止・発音中のボイス数と上限）、各ボイスのオーバーサンプリング比とノート、始まった／終わったフェードを出力 |
 | `--event <frac> simLoad <v>` / `simLoadByStage <v0,..,v4>` / `reprepare -` | `--event` の特別な ID。擬似負荷（窓ごとの負荷率を固定値に置き換える。段ごとの指定が優先）と、同じサンプルレートでの再準備。擬似負荷はレンダラーのビルドにだけある |
 | `--state-check` | 状態を保存して新しいインスタンスに復元し、全パラメーターと集合の指定が一致するかを確認 |
+| `--midi2 <pos> <ch> noteon\|noteoff\|cc\|pb\|cp\|pat <a> <b>` | チャンネル（1〜16）付きの MIDI イベント（複数指定可）。`<pos>` は `@<サンプル番号>` か全長の割合。`pb` は 14 bit（0〜16383・`<b>` は無視）、`cp` はチャンネルプレッシャー、`pat` はポリフォニックアフタータッチ（ノート・値）。範囲外はエラー。同じ位置のイベントは指定した順に送る |
+| `--rpn <pos> <ch> <number> <msb> <lsb\|->` / `--nrpn …` | RPN / NRPN（CC101/100 または CC99/98 で番号を選び、CC6 = MSB、`-` でなければ CC38 = LSB）。例: `--rpn @0 2 0 12 -`（メンバーのベンドの幅 12 半音）、`--rpn @0 1 6 7 -`（MCM: lower 7 本） |
+| `--pb-sweep <every> <first-ch> <last-ch>` | 指定したチャンネルすべてに `<every>` サンプルごとのピッチベンドを、ブロックごとに作って送る（密なベンドの負荷の計測用） |
+| `--set <id> <value>` | プリセットのファイルを読んだ後に、パラメーターを 1 つ直接決める（複数指定可。範囲外・数でない値はエラー） |
+| `--builtin <n>` | ファイルと `--set` の後に、内蔵プリセット n を読む（FACTORY と同じ。名前を出力。範囲外はエラーで止まり何も出力しない） |
+| `--dump-params` | 読み込み（ファイル → `--set` → `--builtin`）の後、互換性と内蔵プリセットに関わる ID（MPE の設定と Mod Matrix の 80 項目を含む）を出力して終わる |
+| `--trace-mpe` | ブロックごとに MPE の状態（オン・オフ、ゾーンと幅、チャンネルの表、各ボイスのチャンネル・ベンド・Note Pressure・Note Slide・ノートの利得）を出力（テスト用のビルド） |
+| `--force-segments` | ベンドが一定でも全ボイスを 16 サンプルの区間で描く（区間の経路のビット一致の確認用。テスト用のビルド） |
+| `--count-alloc` | オーディオ処理（processBlock）の中のメモリ確保の回数を出力（テスト用のビルド） |
+| `--trace-builtin` | `--builtin` が書いたパラメーターを順に出力（テスト用のビルド） |
 
 出力に NaN / Inf が含まれる場合は終了コード 2 で失敗します。
 
@@ -88,6 +100,14 @@ python3 test_presets/verify_autoreduce.py ./build/RdhRender_artefacts/Release/Rd
 cmake --build build --target RdhAutoReduceTest RdhEngineTest --parallel
 ./build/RdhAutoReduceTest
 ./build/RdhEngineTest_artefacts/Release/RdhEngineTest
+```
+
+MPE の検証（標準ライブラリのみ・数秒）と、ベンドの平滑化の単体テスト:
+
+```sh
+python3 test_presets/verify_mpe.py ./build/RdhRender_artefacts/Release/RdhRender
+cmake --build build --target RdhMpeTest --parallel
+./build/RdhMpeTest_artefacts/Release/RdhMpeTest
 ```
 
 ## CI と同じ検証をローカルで走らせる

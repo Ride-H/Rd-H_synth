@@ -9,7 +9,8 @@
 
     Usage:
         RdhRender <preset.rdhs> <out.wav> [--note N] [--secs S] [--sr SR] [--vel V]
-                  [--preload <preset>] [--dump-params]
+                  [--preload <preset>] [--set <id> <value>]... [--builtin <n>]
+                  [--dump-params]
 
     Defaults: note=60 (C4 / MIDI 60), secs=3.0, sr=44100, vel=100.
     The note is held for 60% of the duration, then released, so the tail
@@ -22,12 +23,31 @@
                          duration), then load the main preset again after the
                          note-off (at 80%). Exercises state changes on sounding
                          and released voices.
-    --dump-params      : after loading, print "PARAM <id>=<value>" for the
-                         compatibility-relevant IDs and exit (no render / WAV).
+    --set <id> <value> : (repeatable) after the preset file, set one parameter
+                         (real value, inside its range) directly. The MPE
+                         settings are not kept here: --set changes them like
+                         any other parameter. --set and --builtin act once,
+                         after the first load: the reloads of --midload replace
+                         them (except mpe_enable / mpe_bend_range, kept).
+    --builtin <n>      : after the file and --set, load built-in preset n (as
+                         the FACTORY cards do) and print "BUILTIN <n> <name>".
+                         IDs the built-in does not write keep the file's values.
+                         A number outside the list stops with an error, before
+                         any output.
+    --dump-params      : after loading (file, --set, --builtin), print
+                         "PARAM <id>=<value>" for the IDs that compatibility
+                         and the built-in presets touch (the Phase-2 additions,
+                         the v1.x migration toggles, perf_auto_reduce, the MPE
+                         settings and the 80 Mod Matrix slot fields) and exit
+                         (no render / WAV).
+    --trace-builtin    : (test builds) print every parameter --builtin writes,
+                         in order ("BUILTINWRITE <id>=<value>").
     --dump-dx7         : print the compiled DX7 algorithm table, one line per
                          algorithm, and exit (no preset needed). Lets a script
                          compare the table with an independent reference.
-    --list-params      : print "DEFAULT <id>=<value> hint=<n>" for every parameter
+    --list-params      : print "DEFAULT <id>=<value> hint=<n>" for every parameter,
+                         then "CHOICES <id>=<a>|<b>|..." for every choice
+                         parameter and "SUPPORTS_MPE <0|1>",
                          of a fresh processor (n = AU version hint) and exit.
     --raw-f32 <path>   : also write the output as interleaved little-endian
                          float32 (stereo) — exact samples for hashing, without
@@ -69,15 +89,115 @@
                        : (repeatable) one MIDI event on channel 1 at sample
                          floor(frac * length). Without --notes the default
                          chord is not played.
+    --midi2 <pos> <ch> noteon|noteoff|cc|pb|cp|pat <a> <b>
+                       : (repeatable) one MIDI event on channel <ch> (1-16).
+                         <pos> is @<sample> or a fraction in [0, 1).
+                         noteon/noteoff: note, velocity. cc: number, value.
+                         pb: 14-bit value 0-16383 (<b> ignored). cp: channel
+                         pressure (<b> ignored). pat: note, pressure.
+    --rpn <pos> <ch> <number> <msb> <lsb|->
+    --nrpn <pos> <ch> <number> <msb> <lsb|->
+                       : (repeatable) a registered / non-registered parameter
+                         change: CC101/100 (or 99/98) selecting <number>
+                         (0-16383), then CC6 = <msb> and, unless "-", CC38 =
+                         <lsb>.
+                         --midi, --midi2, --rpn and --nrpn events at the same
+                         sample keep their command-line order (after --notes
+                         events at that sample).
+    --pb-sweep <every> <first-ch> <last-ch>
+                       : a pitch bend on each channel first-ch..last-ch at
+                         every <every>-th sample (from sample <every>), value
+                         8192 + int (4000 * ((k mod 64) / 32 - 1)) for the k-th
+                         time (k from 0), made block by block (CPU measurement
+                         of dense bends without a long event list). Without
+                         --notes the default chord is not played.
+    --force-segments   : (test builds) every voice draws in segments even with a
+                         constant pitch factor (the bit-exact check of that path).
+    --trace-mpe        : (test builds) after every block print "MPE b=<block>
+                         pos=<sample>", the MPE zones and channel table, and
+                         each voice's MPE state.
+    --count-alloc      : (test builds) print "ALLOC process_block=<n>", the
+                         number of heap allocations (malloc / calloc / realloc /
+                         new, via the default malloc zone) made inside
+                         processBlock.
   ==============================================================================
 */
 
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
+#include "be/PresetManager.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <vector>
+
+#if RDH_TEST_HOOKS
+ #include <atomic>
+ #include <cstdint>
+ #include <malloc/malloc.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+
+// --count-alloc: wraps the default malloc zone, through which malloc, calloc,
+// realloc, operator new and JUCE's HeapBlock all allocate. Only allocations
+// made while a CountScope is alive (inside processBlock) are counted.
+namespace rdh_alloc
+{
+    std::atomic<long long> count { 0 };
+    thread_local bool counting = false;
+    malloc_zone_t original {};
+
+    inline void note() noexcept
+    {
+        if (counting)
+            count.fetch_add (1, std::memory_order_relaxed);
+    }
+
+    static void* zoneMalloc   (malloc_zone_t* z, size_t n)                    { note(); return original.malloc (z, n); }
+    static void* zoneCalloc   (malloc_zone_t* z, size_t num, size_t n)        { note(); return original.calloc (z, num, n); }
+    static void* zoneValloc   (malloc_zone_t* z, size_t n)                    { note(); return original.valloc (z, n); }
+    static void* zoneRealloc  (malloc_zone_t* z, void* p, size_t n)           { note(); return original.realloc (z, p, n); }
+    static void* zoneMemalign (malloc_zone_t* z, size_t align, size_t n)      { note(); return original.memalign (z, align, n); }
+    static unsigned zoneBatchMalloc (malloc_zone_t* z, size_t n, void** out, unsigned num)
+    {
+        note();
+        return original.batch_malloc (z, n, out, num);
+    }
+
+    // Swaps the default zone's allocation functions for counting wrappers
+    // (the zone structure is read-only, so its page is made writable for the
+    // swap). Returns false if that fails; then nothing is counted.
+    static bool install() noexcept
+    {
+        auto* zone = malloc_default_zone();
+        if (zone == nullptr || zone->malloc == nullptr)
+            return false;
+        original = *zone;
+        const auto page  = (std::uintptr_t) sysconf (_SC_PAGESIZE);
+        const auto first = (std::uintptr_t) zone & ~(page - 1);
+        const auto last  = ((std::uintptr_t) zone + sizeof (malloc_zone_t) + page - 1) & ~(page - 1);
+        if (mprotect ((void*) first, last - first, PROT_READ | PROT_WRITE) != 0)
+            return false;
+        zone->malloc  = zoneMalloc;
+        zone->calloc  = zoneCalloc;
+        zone->valloc  = zoneValloc;
+        zone->realloc = zoneRealloc;
+        if (zone->version >= 5 && original.memalign != nullptr)
+            zone->memalign = zoneMemalign;
+        if (original.batch_malloc != nullptr)
+            zone->batch_malloc = zoneBatchMalloc;
+        mprotect ((void*) first, last - first, PROT_READ);
+        return true;
+    }
+
+    struct CountScope
+    {
+        explicit CountScope (bool on) noexcept : active (on) { if (active) counting = true; }
+        ~CountScope() { if (active) counting = false; }
+        bool active;
+    };
+}
+#endif
 
 namespace
 {
@@ -108,6 +228,7 @@ namespace
 
         auto tree = juce::ValueTree::fromXml (*xml);
         const bool hasVersionTag = tree.hasProperty ("rdh_version");
+        PresetManager::keepMpeSettings (proc.apvts, tree);   // as the preset dialog
         proc.apvts.replaceState (tree);
 
         if (! hasVersionTag)   // v1.x presets: FM/Noise forced off, as in the plugin
@@ -122,11 +243,16 @@ namespace
     void dumpParams (RdhSynthAudioProcessor& proc)
     {
         // Compatibility-relevant IDs: Phase-2 additions + the v1.x-migration toggles.
-        for (const char* id : { "fm_enable", "fm_algorithm", "fm_feedback",
+        juce::StringArray ids { "fm_enable", "fm_algorithm", "fm_feedback",
                                 "fm_op3_level", "fm_op4_level",
                                 "fm_op5_level", "fm_op6_level",
                                 "noise_enable", "noise_type",
-                                "waveType", "attack", "perf_auto_reduce" })
+                                "waveType", "attack", "perf_auto_reduce",
+                                "mpe_enable", "mpe_bend_range" };
+        for (int s = 0; s < 16; ++s)
+            for (const char* field : { "source", "dest", "amount", "curve", "enable" })
+                ids.add ("mod_slot" + juce::String (s) + "_" + field);
+        for (const auto& id : ids)
             std::cout << "PARAM " << id << "="
                       << *proc.apvts.getRawParameterValue (id) << "\n";
         std::cout << "STATE fmAlgoSchema="
@@ -268,6 +394,10 @@ int main (int argc, char* argv[])
                 std::cout << "DEFAULT " << rp->getParameterID() << "="
                           << juce::String (rp->convertFrom0to1 (rp->getDefaultValue()), 9)
                           << " hint=" << rp->getVersionHint() << "\n";
+        for (auto* p : fresh.getParameters())
+            if (auto* cp = dynamic_cast<juce::AudioParameterChoice*> (p))
+                std::cout << "CHOICES " << cp->getParameterID() << "=" << cp->choices.joinIntoString ("|") << "\n";
+        std::cout << "SUPPORTS_MPE " << (fresh.supportsMPE() ? 1 : 0) << "\n";
         return 0;
     }
     if (args.size() < 2)
@@ -290,6 +420,16 @@ int main (int argc, char* argv[])
     const bool   bench = args.containsOption ("--bench");                          // CPU benchmark timing
     const bool   realtime = args.containsOption ("--realtime");
     const bool   trace    = args.containsOption ("--trace-stage");
+    const bool   traceMpe = args.containsOption ("--trace-mpe");
+    const bool   forceSegments = args.containsOption ("--force-segments");
+    const bool   countAlloc = args.containsOption ("--count-alloc");
+   #if RDH_TEST_HOOKS
+    if (countAlloc && ! rdh_alloc::install()) { std::cerr << "--count-alloc: cannot wrap the default malloc zone\n"; return 1; }
+   #else
+    if (countAlloc) { std::cerr << "--count-alloc needs a test build (RDH_TEST_HOOKS)\n"; return 1; }
+    if (forceSegments) { std::cerr << "--force-segments needs a test build (RDH_TEST_HOOKS)\n"; return 1; }
+    juce::ignoreUnused (trace, traceMpe);
+   #endif
 
     if (! presetFile.existsAsFile())
     {
@@ -307,6 +447,8 @@ int main (int argc, char* argv[])
    #if RDH_TEST_HOOKS
     if (realtime)
         proc.setSimulatedLoadForTesting (0.0);
+    if (forceSegments)
+        proc.setMpeForceSegments (true);
    #endif
 
     // --preload: load a preset first (running-plugin sequence, compatibility check).
@@ -328,6 +470,56 @@ int main (int argc, char* argv[])
                   << proc.apvts.state.getType().toString() << "'): "
                   << presetFile.getFullPathName() << "\n";
         return 1;
+    }
+
+    // --set: parameters set directly after the file (repeatable).
+    for (int i = 0; i < args.size(); ++i)
+        if (args[i] == "--set")
+        {
+            if (i + 2 >= args.size()) { std::cerr << "--set needs <id> <value>\n"; return 1; }
+            const auto id = args[i + 1].text;
+            const auto valueText = args[i + 2].text.trim();
+            auto* p = proc.apvts.getParameter (id);
+            if (p == nullptr) { std::cerr << "--set: unknown parameter " << id << "\n"; return 1; }
+            // A plain decimal number inside the parameter's range: nothing is clamped silently.
+            const auto body = valueText.startsWithChar ('-') ? valueText.substring (1) : valueText;
+            const bool numeric = body.isNotEmpty() && body.containsOnly ("0123456789.") && body.containsAnyOf ("0123456789")
+                              && body.indexOfChar ('.') == body.lastIndexOfChar ('.') && body.length() <= 12;
+            const auto range = p->getNormalisableRange();
+            const float value = valueText.getFloatValue();
+            if (! numeric || value < range.start || value > range.end)
+            {
+                std::cerr << "--set: " << id << " needs a number in [" << range.start << ", " << range.end << "], got \"" << valueText << "\"\n";
+                return 1;
+            }
+            p->setValueNotifyingHost (p->convertTo0to1 (value));
+            i += 2;
+        }
+
+    // --builtin: a built-in preset after the file and --set.
+    if (const int bi = args.indexOfOption ("--builtin"); bi >= 0)
+    {
+        const auto text = bi + 1 < args.size() ? args[bi + 1].text.trim() : juce::String();
+        const int n = text.getIntValue();
+        if (text.isEmpty() || ! text.containsOnly ("0123456789") || text.length() > 2
+            || n < 0 || n >= PresetManager::getNumBuiltinPresets())
+        {
+            std::cerr << "--builtin: number must be 0-" << (PresetManager::getNumBuiltinPresets() - 1) << ", got \"" << text << "\"\n";
+            return 1;
+        }
+        PresetManager pm (proc.apvts);
+       #if RDH_TEST_HOOKS
+        juce::StringArray writes;
+        if (args.containsOption ("--trace-builtin"))
+            PresetManager::writeLog = &writes;
+       #endif
+        pm.loadBuiltinPreset (n);
+       #if RDH_TEST_HOOKS
+        PresetManager::writeLog = nullptr;
+        for (const auto& w : writes)
+            std::cout << "BUILTINWRITE " << w << "\n";
+       #endif
+        std::cout << "BUILTIN " << n << " " << PresetManager::getBuiltinPresetName (n) << "\n";
     }
 
     if (args.containsOption ("--dump-params"))
@@ -429,10 +621,96 @@ int main (int argc, char* argv[])
                       [] (const ParamEvent& a, const ParamEvent& b) { return a.sample < b.sample; });
     size_t nextParamEvent = 0;
 
-    // --midi: single MIDI events at exact sample positions.
+    // --midi / --midi2 / --rpn / --nrpn: single MIDI events at exact sample
+    // positions, kept in command-line order within a sample.
     struct MidiEvent { int sample; juce::MidiMessage msg; };
     std::vector<MidiEvent> midiEvents;
+
+    // <pos> of --midi2/--rpn/--nrpn: "@<sample>" (0 <= sample < length) or a fraction in [0, 1).
+    auto parsePos = [totalSamples] (const juce::String& text, const char* opt, int& sample) -> bool
+    {
+        const auto t = text.trim();
+        if (t.startsWithChar ('@'))
+        {
+            const auto digits = t.substring (1);
+            if (digits.isEmpty() || ! digits.containsOnly ("0123456789") || digits.length() > 9
+                || digits.getIntValue() >= totalSamples)
+            {
+                std::cerr << opt << ": position @<sample> must be in [0, " << totalSamples << "), got \"" << t << "\"\n";
+                return false;
+            }
+            sample = digits.getIntValue();
+            return true;
+        }
+        const double frac = t.getDoubleValue();
+        if (t.isEmpty() || ! t.containsOnly ("0123456789.") || frac < 0.0 || frac >= 1.0)
+        {
+            std::cerr << opt << ": position must be @<sample> or a number in [0, 1), got \"" << t << "\"\n";
+            return false;
+        }
+        sample = (int) std::floor (frac * totalSamples);
+        return true;
+    };
+    // Integer argument in [lo, hi]; anything else is an error (no silent clamping).
+    auto parseInt = [] (const juce::String& text, int lo, int hi, const char* opt, const char* what, int& value) -> bool
+    {
+        const auto t = text.trim();
+        if (t.isEmpty() || ! t.containsOnly ("0123456789") || t.length() > 9
+            || t.getIntValue() < lo || t.getIntValue() > hi)
+        {
+            std::cerr << opt << ": " << what << " must be an integer in [" << lo << ", " << hi << "], got \"" << t << "\"\n";
+            return false;
+        }
+        value = t.getIntValue();
+        return true;
+    };
+
     for (int i = 0; i < args.size(); ++i)
+    {
+        if (args[i] == "--midi2")
+        {
+            if (i + 5 >= args.size()) { std::cerr << "--midi2 needs <pos> <ch> <kind> <a> <b>\n"; return 1; }
+            int sample = 0, ch = 0, a = 0, b = 0;
+            const auto kind = args[i + 3].text;
+            const int aMax = (kind == "pb") ? 16383 : 127;
+            if (! parsePos (args[i + 1].text, "--midi2", sample)
+                || ! parseInt (args[i + 2].text, 1, 16, "--midi2", "channel", ch)
+                || ! parseInt (args[i + 4].text, 0, aMax, "--midi2", "first value", a)
+                || ! parseInt (args[i + 5].text, 0, 127, "--midi2", "second value", b))
+                return 1;
+            juce::MidiMessage m;
+            if      (kind == "noteon")  m = juce::MidiMessage::noteOn  (ch, a, (juce::uint8) juce::jmax (1, b));
+            else if (kind == "noteoff") m = juce::MidiMessage::noteOff (ch, a, (juce::uint8) b);
+            else if (kind == "cc")      m = juce::MidiMessage::controllerEvent (ch, a, b);
+            else if (kind == "pb")      m = juce::MidiMessage::pitchWheel (ch, a);
+            else if (kind == "cp")      m = juce::MidiMessage::channelPressureChange (ch, a);
+            else if (kind == "pat")     m = juce::MidiMessage::aftertouchChange (ch, a, b);
+            else { std::cerr << "--midi2: kind must be noteon, noteoff, cc, pb, cp or pat\n"; return 1; }
+            midiEvents.push_back ({ sample, m });
+            i += 5;
+            continue;
+        }
+        if (args[i] == "--rpn" || args[i] == "--nrpn")
+        {
+            const bool nrpn = args[i] == "--nrpn";
+            const char* opt = nrpn ? "--nrpn" : "--rpn";
+            if (i + 5 >= args.size()) { std::cerr << opt << " needs <pos> <ch> <number> <msb> <lsb|->\n"; return 1; }
+            int sample = 0, ch = 0, number = 0, msb = 0, lsb = -1;
+            if (! parsePos (args[i + 1].text, opt, sample)
+                || ! parseInt (args[i + 2].text, 1, 16, opt, "channel", ch)
+                || ! parseInt (args[i + 3].text, 0, 16383, opt, "number", number)
+                || ! parseInt (args[i + 4].text, 0, 127, opt, "msb", msb))
+                return 1;
+            if (args[i + 5].text.trim() != "-" && ! parseInt (args[i + 5].text, 0, 127, opt, "lsb", lsb))
+                return 1;
+            midiEvents.push_back ({ sample, juce::MidiMessage::controllerEvent (ch, nrpn ? 99 : 101, number >> 7) });
+            midiEvents.push_back ({ sample, juce::MidiMessage::controllerEvent (ch, nrpn ? 98 : 100, number & 127) });
+            midiEvents.push_back ({ sample, juce::MidiMessage::controllerEvent (ch, 6, msb) });
+            if (lsb >= 0)
+                midiEvents.push_back ({ sample, juce::MidiMessage::controllerEvent (ch, 38, lsb) });
+            i += 5;
+            continue;
+        }
         if (args[i] == "--midi")
         {
             if (i + 4 >= args.size()) { std::cerr << "--midi needs <frac> <kind> <a> <b>\n"; return 1; }
@@ -454,9 +732,22 @@ int main (int argc, char* argv[])
             midiEvents.push_back ({ (int) std::floor (frac * totalSamples), m });
             i += 4;
         }
+    }
     std::stable_sort (midiEvents.begin(), midiEvents.end(),
                       [] (const MidiEvent& a, const MidiEvent& b) { return a.sample < b.sample; });
-    const bool chord = ! staggered && midiEvents.empty();
+    int sweepEvery = 0, sweepFirst = 0, sweepLast = 0;
+    if (const int i = args.indexOfOption ("--pb-sweep"); i >= 0)
+    {
+        if (i + 3 >= args.size()
+            || ! parseInt (args[i + 1].text, 1, 1000000, "--pb-sweep", "every", sweepEvery)
+            || ! parseInt (args[i + 2].text, 1, 16, "--pb-sweep", "first channel", sweepFirst)
+            || ! parseInt (args[i + 3].text, sweepFirst, 16, "--pb-sweep", "last channel", sweepLast))
+        {
+            std::cerr << "--pb-sweep needs <every> <first-ch> <last-ch>\n";
+            return 1;
+        }
+    }
+    const bool chord = ! staggered && midiEvents.empty() && sweepEvery == 0;
 
     // --midload: swap presets between blocks, as a host or the preset dialog would.
     juce::File midFile;
@@ -508,6 +799,14 @@ int main (int argc, char* argv[])
         for (const auto& e : midiEvents)
             if (e.sample >= pos && e.sample < pos + n)
                 midi.addEvent (e.msg, e.sample - pos);
+        if (sweepEvery > 0)
+            for (int s = juce::jmax (sweepEvery, (pos + sweepEvery - 1) / sweepEvery * sweepEvery); s < pos + n; s += sweepEvery)
+            {
+                const int k = s / sweepEvery - 1;
+                const int v = 8192 + (int) (4000.0 * ((double) (k % 64) / 32.0 - 1.0));
+                for (int ch = sweepFirst; ch <= sweepLast; ++ch)
+                    midi.addEvent (juce::MidiMessage::pitchWheel (ch, v), s - pos);
+            }
         if (chord)
         {
             if (! noteOnSent)
@@ -525,11 +824,18 @@ int main (int argc, char* argv[])
             }
         }
 
-        proc.processBlock (buf, midi);
+        {
+           #if RDH_TEST_HOOKS
+            const rdh_alloc::CountScope countScope (countAlloc);
+           #endif
+            proc.processBlock (buf, midi);
+        }
 
        #if RDH_TEST_HOOKS
         if (trace)
             std::cout << "TRACE b=" << blockIndex << " pos=" << pos << " " << proc.traceAutoReduce() << "\n";
+        if (traceMpe)
+            std::cout << "MPE b=" << blockIndex << " pos=" << pos << " " << proc.traceMpe() << "\n";
        #endif
         ++blockIndex;
 
@@ -560,6 +866,11 @@ int main (int argc, char* argv[])
     if (args.containsOption ("--dump-voices"))
         for (const auto& line : voiceLines)
             std::cout << line << "\n";
+
+   #if RDH_TEST_HOOKS
+    if (countAlloc)
+        std::cout << "ALLOC process_block=" << rdh_alloc::count.load() << "\n";
+   #endif
 
     if (const int i = args.indexOfOption ("--raw-f32"); i >= 0 && i + 1 < args.size())
         if (! writeRawFloat32 (out, args[i + 1].resolveAsFile()))

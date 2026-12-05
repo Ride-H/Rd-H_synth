@@ -36,6 +36,9 @@ RdhSynthAudioProcessor::RdhSynthAudioProcessor()
         synth.addVoice (v);
         voiceCache.push_back (v); // cache the raw pointer; the synth owns its lifetime
     }
+    synth.attachMpe();
+    for (auto* v : voiceCache)
+        v->setNoteMatrixContext (&noteCtx);
 
     resolveParamPtrs(); // one-time string-ID resolution (never on audio thread)
 
@@ -142,6 +145,8 @@ void RdhSynthAudioProcessor::resolveParamPtrs()
     pp.filterEnvAmount  = p ("filter_env_amount");
 
     pp.perfAutoReduce   = p ("perf_auto_reduce");
+    pp.mpeEnable        = p ("mpe_enable");
+    pp.mpeBendRange     = p ("mpe_bend_range");
 
     static const char* lfoFields[6] = { "rate", "depth", "wave", "phase", "sync", "retrig" };
     for (int i = 0; i < 2; ++i)
@@ -436,7 +441,8 @@ RdhSynthAudioProcessor::createParameterLayout()
 
     // Mod Matrix slots 0–15 (numeric IDs 2100+5s+{0..4}).
     // Host labels use the short "Mod S{n} …" form (80 params in host lists).
-    const juce::StringArray modSources { "LFO1", "LFO2", "Velocity", "AfterTouch", "ModWheel" };
+    const juce::StringArray modSources { "LFO1", "LFO2", "Velocity", "AfterTouch", "ModWheel",
+                                         "Note Pressure", "Note Slide" };
     const juce::StringArray modDests   { "Off", "Filter Cutoff", "Filter Reso", "Pitch",
                                          "Master Volume",
                                          "FM OP1 Level", "FM OP2 Level", "FM OP3 Level", "FM OP4 Level",
@@ -507,6 +513,12 @@ RdhSynthAudioProcessor::createParameterLayout()
     // oversampling ratio and then the voice limit, and recovers when the load
     // stays low. Never applied while the host renders offline.
     layout.add (std::make_unique<juce::AudioParameterBool> (pid ("perf_auto_reduce"), "CPU Auto Reduce", false));
+
+    // ======== MPE (numeric IDs 956, 957) ========
+    // Off by default. The per-note pitch-bend range is in semitones (the MPE
+    // default is 48). Loading a user preset keeps both values.
+    layout.add (std::make_unique<juce::AudioParameterBool> (pid ("mpe_enable"), "MPE", false));
+    layout.add (std::make_unique<juce::AudioParameterInt>  (pid ("mpe_bend_range"), "MPE Bend Range", 0, 96, 48));
 
     return layout;
 }
@@ -587,6 +599,10 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     juce::ScopedNoDenormals noDenormals;
     buffer.clear();
 
+    // MPE on/off and the per-note bend range take effect at the block start
+    // (switching releases every note).
+    synth.setMpe (*pp.mpeEnable > 0.5f, juce::roundToInt (pp.mpeBendRange->load()));
+
     keyboardState.processNextMidiBuffer (midiMessages, 0, buffer.getNumSamples(), true);
 
     // --- Modulation-source scan (after keyboardState → host + UI keys).
@@ -612,7 +628,9 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         }
         else if (msg.isController() && msg.getControllerNumber() == 1)
             modWheelVal = (float) msg.getControllerValue() / 127.0f;
-        else if (msg.isChannelPressure())
+        else if (msg.isChannelPressure()
+                 && (! synth.isMpeOn()   // MPE on: member channels' pressure is per-note
+                     || synth.getMpeState().locate (msg.getChannel()).role != rdh::synth::MpeRole::Member))
             aftertouchVal = (float) msg.getChannelPressureValue() / 127.0f;
     }
 
@@ -709,6 +727,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     float pitchFactor = 1.0f;
     float ratioFactor[numOps] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     bool  voiceFilterPath = fenvOn;
+    noteCtx.active = false;
 
     if (slotActive)
     {
@@ -751,17 +770,37 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             sl.enable = *pp.modSlot[s][4] > 0.5f;
         }
 
-        const auto mod = modMatrix.evaluate (src);
-        cutoffEff   = cutoff * std::exp2f (mod.cutoffOct);
-        resoEff     = juce::jlimit (0.1f, 10.0f, resonance + mod.resoAdd);
-        volumeEff   = juce::jlimit (0.0f, 1.0f, volume * mod.volScale); // saturates at 1.0
-        pitchFactor = std::exp2f (mod.pitchSemis / 12.0f);
-        for (int o = 0; o < 4; ++o)
+        if (modMatrix.usesNoteSources())
         {
-            opp[o].level   = juce::jlimit (0.0f, 1.0f, opp[o].level + mod.opLevelAdd[o]);
-            ratioFactor[o] = std::exp2f (mod.opRatioOct[o]);
+            // Per-note evaluation: Master Volume's instance part stays
+            // here; each voice evaluates the rest with its own note values.
+            noteCtx.active    = true;
+            noteCtx.gain      = modMatrix.usesNoteGain();
+            noteCtx.matrix    = &modMatrix;
+            noteCtx.instance  = modMatrix.instanceSum (src);
+            noteCtx.cutoff    = cutoff;
+            noteCtx.resonance = resonance;
+            noteCtx.cutoffMax = (float) (cachedSampleRate * 0.49);
+            for (int o = 0; o < 4; ++o)
+                noteCtx.opLevel[o] = opp[o].level;
+            const auto inst = rdh::synth::ModMatrix::finalize (noteCtx.instance);
+            volumeEff       = juce::jlimit (0.0f, 1.0f, volume * inst.volScale);
+            voiceFilterPath = voiceFilterPath || modMatrix.touchesFilter();
         }
-        voiceFilterPath = voiceFilterPath || mod.filterActive;
+        else
+        {
+            const auto mod = modMatrix.evaluate (src);
+            cutoffEff   = cutoff * std::exp2f (mod.cutoffOct);
+            resoEff     = juce::jlimit (0.1f, 10.0f, resonance + mod.resoAdd);
+            volumeEff   = juce::jlimit (0.0f, 1.0f, volume * mod.volScale); // saturates at 1.0
+            pitchFactor = std::exp2f (mod.pitchSemis / 12.0f);
+            for (int o = 0; o < 4; ++o)
+            {
+                opp[o].level   = juce::jlimit (0.0f, 1.0f, opp[o].level + mod.opLevelAdd[o]);
+                ratioFactor[o] = std::exp2f (mod.opRatioOct[o]);
+            }
+            voiceFilterPath = voiceFilterPath || mod.filterActive;
+        }
     }
     cutoffEff = juce::jlimit (20.0f, (float) (cachedSampleRate * 0.49), cutoffEff);
 
@@ -803,7 +842,8 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         // voiceFilterPath false in the default state → bit-exact legacy path.
         v->setFilterEnvParams (fenvParams);
         v->setFilterEnvAmount (fenvAmount);
-        v->setFilterTarget    (cutoffEff, resoEff, voiceFilterPath);
+        if (! noteCtx.active)   // per-note evaluation sets each voice's own below
+            v->setFilterTarget (cutoffEff, resoEff, voiceFilterPath);
         v->setPitchModFactor  ((double) pitchFactor);
         if (modActive || modWasActive)   // ...WasActive: restore factors to 1 once
             v->setFMPitchRatioFactors (pitchFactor, ratioFactor);
@@ -829,11 +869,19 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         v->setNoiseFilterSend (noiseFltSend);
         v->setNoiseDirectOut  (noiseDirOut);
         v->setNoiseEGParams   (noiseEGAtk, noiseEGDec, noiseEGSus, noiseEGRel);
+
+        // Per-note evaluation replaces the instance filter target, pitch / FM
+        // factors and operator levels 1-4 set above with the voice's own.
+        if (noteCtx.active)
+            v->applyNoteMatrix (voiceFilterPath);
+        else
+            v->noteMatrixOff();
     }
     modWasActive = modActive;
 
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
     arActiveVoices.store (synth.countSoundingVoices(), std::memory_order_relaxed);
+    publishMpeStatus();
 
     // Smoothed gain ramp instead of an instantaneous applyGain.
     volumeSmoothed.setTargetValue (volumeEff); // == volume when matrix off
@@ -857,6 +905,39 @@ RdhSynthAudioProcessor::AutoReduceStatus RdhSynthAudioProcessor::getAutoReduceSt
     s.voiceLimit      = arVoiceLimit.load (std::memory_order_relaxed);
     s.overloadEvents  = arEvents.load (std::memory_order_relaxed);
     return s;
+}
+
+void RdhSynthAudioProcessor::publishMpeStatus() noexcept
+{
+    const auto& s = synth.getMpeState();
+    const auto& lo = s.zones[(size_t) rdh::synth::MpeState::kLower];
+    const auto& up = s.zones[(size_t) rdh::synth::MpeState::kUpper];
+    mpeStEnabled      .store (synth.isMpeOn(),   std::memory_order_relaxed);
+    mpeStLowerMembers .store (lo.members,        std::memory_order_relaxed);
+    mpeStUpperMembers .store (up.members,        std::memory_order_relaxed);
+    mpeStLowerPerNote .store (s.perNoteRange (rdh::synth::MpeState::kLower), std::memory_order_relaxed);
+    mpeStUpperPerNote .store (s.perNoteRange (rdh::synth::MpeState::kUpper), std::memory_order_relaxed);
+    mpeStLowerMaster  .store (lo.masterRange,    std::memory_order_relaxed);
+    mpeStUpperMaster  .store (up.masterRange,    std::memory_order_relaxed);
+    mpeStLowerOverride.store (lo.perNoteOverride, std::memory_order_relaxed);
+    mpeStUpperOverride.store (up.perNoteOverride, std::memory_order_relaxed);
+    mpeStMcm          .store (s.mcmReceived,     std::memory_order_relaxed);
+}
+
+RdhSynthAudioProcessor::MpeStatus RdhSynthAudioProcessor::getMpeStatus() const noexcept
+{
+    MpeStatus m;
+    m.enabled           = mpeStEnabled.load (std::memory_order_relaxed);
+    m.lowerMembers      = mpeStLowerMembers.load (std::memory_order_relaxed);
+    m.upperMembers      = mpeStUpperMembers.load (std::memory_order_relaxed);
+    m.lowerPerNoteRange = mpeStLowerPerNote.load (std::memory_order_relaxed);
+    m.upperPerNoteRange = mpeStUpperPerNote.load (std::memory_order_relaxed);
+    m.lowerMasterRange  = mpeStLowerMaster.load (std::memory_order_relaxed);
+    m.upperMasterRange  = mpeStUpperMaster.load (std::memory_order_relaxed);
+    m.lowerOverride     = mpeStLowerOverride.load (std::memory_order_relaxed);
+    m.upperOverride     = mpeStUpperOverride.load (std::memory_order_relaxed);
+    m.mcmReceived       = mpeStMcm.load (std::memory_order_relaxed);
+    return m;
 }
 
 // Stage 0 with nothing pending and the back-off forgotten. The voices take
@@ -991,6 +1072,27 @@ juce::String RdhSynthAudioProcessor::traceAutoReduce()
          + " voices=" + juce::String (s.activeVoices)
          + " limit=" + juce::String (s.voiceLimit)
          + " os=" + os + " notes=" + notes + fades;
+}
+
+void RdhSynthAudioProcessor::setMpeForceSegments (bool on)
+{
+    for (auto* v : voiceCache)
+        v->setMpeForceSegments (on);
+}
+
+juce::String RdhSynthAudioProcessor::traceMpe()
+{
+    const auto st = getMpeStatus();
+    juce::String s = synth.describeMpe();
+    s << " status=" << (st.enabled ? 1 : 0) << "/" << st.lowerMembers << "/" << st.upperMembers
+      << "/n" << st.lowerPerNoteRange << "," << st.upperPerNoteRange
+      << "/m" << st.lowerMasterRange << "," << st.upperMasterRange
+      << "/o" << (st.lowerOverride ? 1 : 0) << (st.upperOverride ? 1 : 0)
+      << "/mcm" << (st.mcmReceived ? 1 : 0);
+    for (size_t i = 0; i < voiceCache.size(); ++i)
+        s << " | v" << (int) i << " note=" << voiceCache[i]->getCurrentlyPlayingNote()
+          << " " << voiceCache[i]->describeMpe();
+    return s;
 }
 #endif
 
