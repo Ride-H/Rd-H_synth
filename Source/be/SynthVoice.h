@@ -409,6 +409,8 @@ public:
    #endif
    #ifdef RDH_ENGINE_PROBES
     const rdh::synth::FMEngine& probeFmEngine() const noexcept { return fmEngine; }
+    double probeOscPhase (int u, int o) const noexcept           { return phase[u][o]; }
+    void   probeSetOscPhase (int u, int o, double p) noexcept    { phase[u][o] = p; }
     // Each renderSamples call since the last take: its position in the
     // block, length, bend (semitones) and the (capped) factor used.
     struct ProbeSegment { int start = 0, length = 0; double semitones = 0.0, ratio = 1.0; };
@@ -475,7 +477,11 @@ private:
                     if (!oscEnabled[o]) continue;
                     oscSum      += generateSample (phase[u][o], waveTypes[o]);
                     phase[u][o] += freq / sr;
-                    if (phase[u][o] >= 1.0) phase[u][o] -= 1.0;
+                    // Subtracting the whole part instead of 1: identical for a phase in
+                    // [1, 2) (an increment below 1), and it folds an increment above 1
+                    // (the pitch pushed past the sample rate) back into [0, 1) so the
+                    // saw / triangle stay bounded. No extra comparison in the loop.
+                    if (phase[u][o] >= 1.0) phase[u][o] -= std::floor (phase[u][o]);
                 }
             }
 

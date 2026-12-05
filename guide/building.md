@@ -102,10 +102,11 @@ cmake --build build --target RdhAutoReduceTest RdhEngineTest --parallel
 ./build/RdhEngineTest_artefacts/Release/RdhEngineTest
 ```
 
-MPE の検証（標準ライブラリのみ・数秒）と、ベンドの平滑化の単体テスト:
+MPE の検証（標準ライブラリのみ・数秒）、極端なピッチで出力が有界であることの検証、ベンドの平滑化と OSC の位相の単体テスト:
 
 ```sh
 python3 test_presets/verify_mpe.py ./build/RdhRender_artefacts/Release/RdhRender
+python3 test_presets/verify_osc_range.py ./build/RdhRender_artefacts/Release/RdhRender
 cmake --build build --target RdhMpeTest --parallel
 ./build/RdhMpeTest_artefacts/Release/RdhMpeTest
 ```

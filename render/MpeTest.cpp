@@ -28,6 +28,14 @@
 //   oscap   the FM oversampling ratio going 4 -> 2 (an auto reduce stage)
 //           during a bend ramp: every operator's phase stays within 1e-9
 //           cycles of a voice that keeps ratio 4.
+//   oscphase the oscillator phase, sample by sample, for increments below,
+//           at and above 1 (up to 1000): always in [0, 1) and equal to
+//           s - floor (s) of the previous phase plus the increment; below 1
+//           also equal to the old "subtract 1 once". An increment of exactly
+//           1.0 from the phase 1 - 2^-53 is the one point where the two
+//           differ (the old formula left 1.0).
+//   mpecap  the MPE bend cap: note 120 with pitch EG +24 at 44.1 kHz and a
+//           bend away from the centre is drawn with the factor fMax / base.
 
 #include <JuceHeader.h>
 #include "be/RdhSynthesiser.h"
@@ -427,6 +435,87 @@ namespace
     }
 
     //==========================================================================
+    void oscPhaseCases()
+    {
+        struct Case { double sr, factor, startPhase; const char* name; };
+        const double justBelow1 = std::nextafter (1.0, 0.0), justAbove1 = std::nextafter (1.0, 2.0);
+        // At 44 kHz the factors next to 100 give increments exactly next to 1 (checked below), so the
+        // sum 2 - 2^-52 (from 1 - 2^-53, the largest that stays below 2) is reached.
+        const double factorBelow = std::nextafter (100.0, 0.0), factorAbove = std::nextafter (100.0, 200.0);
+        check (juce::exactlyEqual ((440.0 * factorBelow * 1.0) / 44000.0, justBelow1)
+                   && juce::exactlyEqual ((440.0 * factorAbove * 1.0) / 44000.0, justAbove1),
+               "oscphase: the factors next to 100 at 44 kHz give increments exactly nextafter (1, 0) and nextafter (1, 2)");
+        const std::vector<Case> cases {
+            { 44100.0, 0.3 * 44100.0 / 440.0, 0.0, "0.3" },
+            { 44100.0, 0.99 * 44100.0 / 440.0, justBelow1, "0.99 from 1 - 2^-53" },
+            { 44000.0, factorBelow, justBelow1, "nextafter (1, 0) from 1 - 2^-53" },
+            { 44000.0, 100.0, 0.0, "exactly 1.0" },
+            { 44000.0, factorAbove, 0.0, "nextafter (1, 2)" },
+            { 44100.0, 1.5 * 44100.0 / 440.0, 0.25, "1.5" },
+            { 44100.0, 2.0 * 44100.0 / 440.0, 0.0, "2.0" },
+            { 44100.0, 4.684 * 44100.0 / 440.0, 0.0, "4.684" },
+            { 44100.0, 1000.0 * 44100.0 / 440.0, 0.1, "1000" } };
+        for (const auto& c : cases)
+        {
+            Rig r (c.sr, 10001);
+            r.synth.noteOn (1, 69, 0.8f);
+            auto* voice = r.voices[(size_t) r.voiceOf (69)];
+            voice->setPitchModFactor (c.factor);
+            voice->probeSetOscPhase (0, 0, c.startPhase);
+            const double inc = (440.0 * c.factor * 1.0) / c.sr;   // the voice's order: base x factor x detune / sr
+            double ref = c.startPhase, old = c.startPhase;
+            bool same = true, inRange = true, sameAsOld = true;
+            for (int n = 0; n < 10000; ++n)
+            {
+                r.call (1);
+                const double s = ref + inc;
+                ref = s - std::floor (s);
+                double so = old + inc;
+                if (so >= 1.0)
+                    so -= 1.0;
+                old = so;
+                const double p = voice->probeOscPhase (0, 0);
+                same      = same && juce::exactlyEqual (p, ref);
+                inRange   = inRange && p >= 0.0 && p < 1.0;
+                sameAsOld = sameAsOld && juce::exactlyEqual (p, old);
+            }
+            check (same && inRange && (inc >= 1.0 || sameAsOld),
+                   juce::String ("oscphase: increment ") + c.name + " (" + juce::String (inc, 17) + "): s - floor (s) every sample"
+                       + (inc < 1.0 ? ", and the old formula" : "") + ", always in [0, 1)");
+        }
+        Rig r (44000.0, 4);
+        r.synth.noteOn (1, 69, 0.8f);
+        auto* voice = r.voices[(size_t) r.voiceOf (69)];
+        voice->setPitchModFactor (100.0);
+        voice->probeSetOscPhase (0, 0, justBelow1);
+        r.call (1);
+        check (juce::exactlyEqual (voice->probeOscPhase (0, 0), 0.0) && juce::exactlyEqual (justBelow1 + 1.0, 2.0),
+               "oscphase: increment exactly 1.0 from 1 - 2^-53 gives 0 (the sum rounds to 2.0; the old formula left 1.0)");
+    }
+
+    //==========================================================================
+    void mpeCapCase()
+    {
+        Rig r (44100.0, 1024);
+        for (auto* v : r.voices)
+            v->setPitchEnvAmount (24.0f);
+        juce::MidiBuffer mb;
+        mb.addEvent (pb (2, 8300), 0);
+        mb.addEvent (on (2, 120), 0);
+        r.buf.clear();
+        r.synth.renderNextBlock (r.buf, mb, 0, 512);
+        auto* voice = r.voices[(size_t) r.voiceOf (120)];
+        const double fMax = 0.45 * 44100.0 / std::exp2 ((double) juce::jmax (0.0f, 24.0f) / 12.0);
+        const double base = juce::MidiMessage::getMidiNoteInHertz (120) * 1.0;
+        const auto segments = voice->probeTakeSegments();
+        bool capped = ! segments.empty();
+        for (const auto& s : segments)
+            capped = capped && juce::exactlyEqual (s.ratio, fMax / base);
+        check (capped, "mpecap: note 120, pitch EG +24, bend 8300: every segment drawn with fMax / base ("
+                           + juce::String (fMax / base, 9) + ")");
+    }
+
+    //==========================================================================
     void denseCase()
     {
         // A bend every 1 ms (44 samples), a 2 Hz sine of +-12 semitones: the largest lag of the
@@ -461,6 +550,8 @@ int main()
     rampCases();
     fmCases();
     osCapCase();
+    oscPhaseCases();
+    mpeCapCase();
     denseCase();
     std::printf ("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
