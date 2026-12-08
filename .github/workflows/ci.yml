@@ -74,13 +74,16 @@ jobs:
       - name: Verify CPU auto reduce (simulated load)
         run: python3 test_presets/verify_autoreduce.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
-      - name: MPE pitch-bend unit test
+      - name: MPE pitch-bend and oscillator-phase unit test
         run: |
           cmake --build build-ci --target RdhMpeTest --parallel 3
           ./build-ci/RdhMpeTest_artefacts/Release/RdhMpeTest
 
       - name: Verify MPE (channels, zones, bends, per-note sources)
         run: python3 test_presets/verify_mpe.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
+      - name: Verify oscillator range (pitch past the sample rate stays bounded)
+        run: python3 test_presets/verify_osc_range.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
       - name: Plugin code has no test entry points
         # nm writes to files so that a failing nm stops the step; each file must
