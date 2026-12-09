@@ -172,6 +172,7 @@ public:
     // The last block: state at its start, fade position, the two reads of the
     // generation and the load count, whether a commit was tried / made.
     juce::String tracePresetSwitch() const;
+    juce::String traceRamps() const;   // the parameter-change moves (--trace-ramp)
     // Every voice's settings: waveforms, amp envelope, filter coefficients, FM.
     juce::StringArray describeVoiceSettings() const;
     // Deterministic noise (renderer): voice i gets seed + i.
@@ -281,6 +282,11 @@ private:
     BlockParams blockParams[2];
     int         committedParams = 0;
     void readBlockParams (BlockParams&) const noexcept;
+    // True when going from `before` to `after` changes the structure of what a
+    // sounding voice draws (waveform, an oscillator on/off, unison count, FM or
+    // noise on/off, the FM algorithm within one set, the noise type): such a
+    // change made outside a preset load fades out and switches at zero.
+    static bool switchesSound (const BlockParams& before, const BlockParams& after) noexcept;
 
     //==========================================================================
     // Preset switching. The two atomics are written by preset
@@ -377,6 +383,14 @@ private:
 
     // Smoothed master volume — prevents clicks on automation step changes.
     juce::LinearSmoothedValue<float> volumeSmoothed { 0.7f };
+    // A volume change while voices sound and no slot moves the volume:
+    // moved by this glide (tau 2.5 ms) instead of the 5 ms linear ramp.
+    rdh::synth::TwoPoleGlide volumeGlide;
+    // The legacy filter path's coefficient move (log2 cutoff and Q, tau 6 ms,
+    // every 16 samples of the running position) and that position.
+    LegacyFilterMove legacyMove;
+    std::int64_t     runPos = 0;
+    VoiceBlockContext voiceCtx;   // read by every voice (set once per block)
 
     void pushSamplesToSpectrumFifo (const float* data, int numSamples) noexcept;
 

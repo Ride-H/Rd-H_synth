@@ -155,6 +155,16 @@
                          (its <ms> end times count from there).
     --prepare-at <ms>  : call prepareToPlay again (same rate and block) at the
                          first block from <ms> after 30% of the length.
+    --ramp <id> <from> <to> <t0> <t1>
+                       : at every block start from <t0> to <t1> seconds, set the
+                         parameter to the straight line from <from> to <to>
+                         (the last value once after <t1>; repeatable).
+    --block-pattern <n,n,...>
+                       : the block lengths cycle through the list (1..8192;
+                         prepared with the longest).
+    --trace-ramp       : after every block print "RAMP b=<block> pos=<sample>"
+                         and the parameter-change moves (volume glide, legacy
+                         filter move, each voice's corrections and filter move).
   ==============================================================================
 */
 
@@ -466,6 +476,24 @@ int main (int argc, char* argv[])
     const double secs  = juce::jmax   (0.1,    getDoubleArg (args, "--secs", 3.0));
     const double sr    = juce::jmax   (8000.0, getDoubleArg (args, "--sr",   44100.0));
     const int    block = juce::jlimit (16, 8192, getIntArg  (args, "--block", 512));
+    std::vector<int> blockPattern;   // --block-pattern (test builds)
+   #if RDH_TEST_HOOKS
+    for (int i = 0; i + 1 < args.size(); ++i)
+    {
+        if (args[i] != "--block-pattern")
+            continue;
+        juce::StringArray parts;
+        parts.addTokens (args[i + 1].text, ",", {});
+        for (const auto& s : parts)
+        {
+            const int v = s.trim().getIntValue();
+            if (v < 1 || v > 8192) { std::cerr << "--block-pattern: lengths must be 1..8192\n"; return 1; }
+            blockPattern.push_back (v);
+        }
+        if (blockPattern.empty()) { std::cerr << "--block-pattern needs lengths\n"; return 1; }
+    }
+   #endif
+    const int prepBlock = blockPattern.empty() ? block : *std::max_element (blockPattern.begin(), blockPattern.end());
     const int    poly  = juce::jlimit (1, 16,    getIntArg  (args, "--poly",  1)); // polyphonic chord
     const bool   bench = args.containsOption ("--bench");                          // CPU benchmark timing
     const bool   realtime = args.containsOption ("--realtime");
@@ -493,7 +521,7 @@ int main (int argc, char* argv[])
     // fires parameter updates (ADSR::setParameters asserts sampleRate > 0).
     proc.setPlayConfigDetails (0, 2, sr, block);
     proc.setNonRealtime (! realtime);
-    proc.prepareToPlay (sr, block);
+    proc.prepareToPlay (sr, prepBlock);
    #if RDH_TEST_HOOKS
     if (realtime)
         proc.setSimulatedLoadForTesting (0.0);
@@ -671,6 +699,24 @@ int main (int argc, char* argv[])
                       [] (const ParamEvent& a, const ParamEvent& b) { return a.sample < b.sample; });
     size_t nextParamEvent = 0;
 
+    // --ramp (test builds): a parameter moved along a straight line, set at
+    // every block start in [t0, t1] and once more after t1.
+    struct Ramp { juce::String id; float from, to; int s0, s1; bool done = false; };
+    std::vector<Ramp> ramps;
+   #if RDH_TEST_HOOKS
+    for (int i = 0; i < args.size(); ++i)
+        if (args[i] == "--ramp")
+        {
+            if (i + 5 >= args.size()) { std::cerr << "--ramp needs <id> <from> <to> <t0> <t1>\n"; return 1; }
+            if (proc.apvts.getParameter (args[i + 1].text) == nullptr) { std::cerr << "--ramp: unknown parameter " << args[i + 1].text << "\n"; return 1; }
+            Ramp r { args[i + 1].text, args[i + 2].text.getFloatValue(), args[i + 3].text.getFloatValue(),
+                     (int) std::floor (args[i + 4].text.getDoubleValue() * sr), (int) std::floor (args[i + 5].text.getDoubleValue() * sr) };
+            if (r.s1 <= r.s0) { std::cerr << "--ramp: <t1> must be after <t0>\n"; return 1; }
+            ramps.push_back (r);
+            i += 5;
+        }
+   #endif
+
     // --midi / --midi2 / --rpn / --nrpn: single MIDI events at exact sample
     // positions, kept in command-line order within a sample.
     struct MidiEvent { int sample; juce::MidiMessage msg; };
@@ -819,6 +865,9 @@ int main (int argc, char* argv[])
     std::vector<float> fadeGains;
     const bool traceFade = args.containsOption ("--trace-fade");
    #if RDH_TEST_HOOKS
+    const bool traceRamp = args.containsOption ("--trace-ramp");
+   #endif
+   #if RDH_TEST_HOOKS
     if (const int i = args.indexOfOption ("--test-load-at"); i >= 0 && i + 1 < args.size())
         testStartSample = midLoadSample + (int) std::lround (args[i + 1].text.getDoubleValue() * sr / 1000.0);
     if (const int i = args.indexOfOption ("--prepare-at"); i >= 0 && i + 1 < args.size())
@@ -858,7 +907,8 @@ int main (int argc, char* argv[])
         || args.containsOption ("--midbuiltin") || args.containsOption ("--midstate") || args.containsOption ("--midaimatch")
         || args.containsOption ("--midload-split") || args.containsOption ("--load-during-read")
         || args.containsOption ("--load-begin-only") || args.containsOption ("--trace-voice-params") || args.containsOption ("--noise-seed")
-        || args.containsOption ("--test-load-at") || args.containsOption ("--prepare-at"))
+        || args.containsOption ("--test-load-at") || args.containsOption ("--prepare-at")
+        || args.containsOption ("--ramp") || args.containsOption ("--block-pattern") || args.containsOption ("--trace-ramp"))
     {
         std::cerr << "the preset-switch options need a test build (RDH_TEST_HOOKS)\n";
         return 1;
@@ -873,7 +923,8 @@ int main (int argc, char* argv[])
     const auto t0 = std::chrono::steady_clock::now();
     while (pos < totalSamples)
     {
-        const int n = juce::jmin (block, totalSamples - pos);
+        const int len = blockPattern.empty() ? block : blockPattern[(size_t) blockIndex % blockPattern.size()];
+        const int n = juce::jmin (len, totalSamples - pos);
 
         // Wall time of a load call made between blocks (--trace-fade).
         auto timed = [&] (const char* kind, auto&& load)
@@ -903,7 +954,7 @@ int main (int argc, char* argv[])
         if (prepareSample >= 0 && ! prepared && pos >= prepareSample)
         {
             prepared = true;
-            proc.prepareToPlay (sr, block);
+            proc.prepareToPlay (sr, prepBlock);
         }
         if (testLoad != TestLoad::none && ! testBegun && pos >= testStartSample)
         {
@@ -952,8 +1003,16 @@ int main (int argc, char* argv[])
         }
        #endif
 
+        for (auto& r : ramps)
+            if (! r.done && pos >= r.s0)
+            {
+                const float t = juce::jlimit (0.0f, 1.0f, (float) (pos - r.s0) / (float) (r.s1 - r.s0));
+                if (auto* p = proc.apvts.getParameter (r.id))
+                    p->setValueNotifyingHost (p->convertTo0to1 (r.from + (r.to - r.from) * t));
+                r.done = pos > r.s1;
+            }
         while (nextParamEvent < paramEvents.size() && paramEvents[nextParamEvent].sample < pos + n)
-            if (! applyEvent (proc, paramEvents[nextParamEvent++], sr, block))
+            if (! applyEvent (proc, paramEvents[nextParamEvent++], sr, prepBlock))
                 return 1;
 
         juce::AudioBuffer<float> buf (2, n);
@@ -1008,6 +1067,8 @@ int main (int argc, char* argv[])
             proc.presetSwitchMidReadHook = nullptr;   // fired once, inside the block just rendered
         if (traceFade)
             std::cout << "FADE b=" << blockIndex << " pos=" << pos << " " << proc.tracePresetSwitch() << "\n";
+        if (traceRamp)
+            std::cout << "RAMP b=" << blockIndex << " pos=" << pos << " " << proc.traceRamps() << "\n";
         if (trace)
             std::cout << "TRACE b=" << blockIndex << " pos=" << pos << " " << proc.traceAutoReduce() << "\n";
         if (traceMpe)

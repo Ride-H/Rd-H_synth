@@ -20,9 +20,43 @@
 #include "dsp/NoiseGenerator.h"
 #include "MpeState.h"
 #include "dsp/ModMatrix.h"
+#include "dsp/TwoPoleGlide.h"
 #include <array>
 #include <cstdint>
 #include <vector>
+
+//==============================================================================
+// The voice filter with access to its state, to hand a direct-form-I state back
+// to the transposed form after a coefficient move. No members are added.
+class RdhIIRFilter : public juce::IIRFilter
+{
+public:
+    void setState (float s1, float s2) noexcept { v1 = s1; v2 = s2; }
+};
+
+// The legacy filter path's move, owned by the processor: log2 cutoff and log2
+// Q glides at their state of the block start, and the exact coefficients the
+// move ends on. Voices copy it and advance their copies the same way.
+struct LegacyFilterMove
+{
+    rdh::synth::TwoPoleGlide f, q;
+    juce::IIRCoefficients    target;
+    bool active() const noexcept { return f.active || q.active; }
+};
+
+// What every voice reads in a block, written by the processor once per block
+// (the voices keep a pointer to it): whether a change may begin a correction
+// (false in a block that switches a preset at zero output), the running
+// position of the block's first sample (the filter moves update on its
+// multiples of 16 and 4), and the legacy path's move (nullptr while the voice
+// filter path is on).
+struct VoiceBlockContext
+{
+    bool                    rampsAllowed = false;
+    std::int64_t            pos = 0;
+    const LegacyFilterMove* legacy = nullptr;
+    bool                    legacyMoving = false;   // legacy != nullptr and its move is under way
+};
 
 //==============================================================================
 class RdhSynthSound : public juce::SynthesiserSound
@@ -65,6 +99,17 @@ public:
         fmEngine.prepare  (newRate);
         noiseGen.prepare  (newRate);
         mpeRampLength = juce::jmax (1, (int) std::lround (0.005 * newRate));
+        {
+            const int L = juce::jmax (1, (int) std::lround (0.005 * newRate));
+            fadeGain.resize ((size_t) L + 1);   // prepare time, not the audio thread
+            for (int k = 0; k <= L; ++k)
+                fadeGain[(size_t) k] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * (float) k / (float) L);
+        }
+        ampCorr.setTiming (0.0025, newRate, 1.0e-5);    // tau 2.5 ms, every sample
+        fenvCorr.setTiming (0.0025, newRate, 1.0e-5);
+        corrF.setTiming (0.006, newRate / 16.0, 1.0e-4); // tau 6 ms, every 16 samples (log2)
+        corrQ.setTiming (0.006, newRate / 16.0, 1.0e-4);
+        endRamps();
     }
 
     //==========================================================================
@@ -75,6 +120,11 @@ public:
         currentVelocity = velocity;
         fadeLeft        = 0;
         mpeBeginNote();
+        ampCorr.stop();
+        ampCorrFresh = false;
+        fenvCorr.stop();
+        fenvCorrFresh = false;
+        finishFilterMove();
 
         for (auto& uniPhases : phase)
             for (auto& p : uniPhases) p = 0.0;
@@ -113,9 +163,39 @@ public:
     {
         if (allowTailOff)
         {
+            // A note-off before the first sample of the block in which a
+            // sustain correction began: the envelope releases from the value it
+            // still holds (the old sustain), so the correction is found again
+            // from both envelopes after their note-off.
+            juce::ADSR old;
+            if (ampCorrFresh)
+            {
+                ampCorr.offset (-ampLastDelta);
+                old = ampOldCopy;
+                old.noteOff();
+            }
             oscEnv.noteOff();
+            if (ampCorrFresh)
+            {
+                juce::ADSR now = oscEnv;
+                ampLastDelta = (double) old.getNextSample() - (double) now.getNextSample();
+                ampCorr.offset (ampLastDelta);
+            }
             pitchEnvelope.noteOff();
+            juce::ADSR fold;
+            if (fenvCorrFresh)
+            {
+                fenvCorr.offset (-fenvLastDelta);
+                fold = fenvOldCopy;
+                fold.noteOff();
+            }
             filterEnv.noteOff();
+            if (fenvCorrFresh)
+            {
+                juce::ADSR now = filterEnv;
+                fenvLastDelta = (double) fold.getNextSample() - (double) now.getNextSample();
+                fenvCorr.offset (fenvLastDelta);
+            }
             fmEngine.noteOff();
             noiseGen.noteOff();
         }
@@ -127,6 +207,11 @@ public:
             fmEngine.reset();
             noiseGen.reset();
             fadeLeft = 0;
+            ampCorr.stop();
+            ampCorrFresh = false;
+            fenvCorr.stop();
+            fenvCorrFresh = false;
+            finishFilterMove();
             clearCurrentNote();
         }
     }
@@ -144,7 +229,24 @@ public:
     {
         // Voice stays alive while ANY envelope (OSC / FM ops / Noise) is active,
         // so long FM/Noise releases are not cut off (every envelope keeps the voice alive).
+        ampCorrFresh = fenvCorrFresh = false;   // from here a note-off follows the first drawn sample
         if (! anyEnvelopeActive()) { finishNote (startSample); return; }
+
+        // The legacy path's move: a sounding voice joins it (a note that
+        // starts during the move too).
+        if (filterMoving && ! filterMoveLegacy && ! voiceFilterPath)
+            moveToLegacyPath();   // a voice-path move whose path has ended
+        if (filterMoving)
+        {
+            if (filterMoveLegacy && legPos != blockCtx->pos && blockCtx->legacy != nullptr)
+            {
+                legF = blockCtx->legacy->f;   // the block's first call: the copies restart from the processor's state
+                legQ = blockCtx->legacy->q;
+                legPos = blockCtx->pos;
+            }
+        }
+        else if (blockCtx->legacyMoving && ! voiceFilterPath)
+            beginLegacyMove (startSample);
 
         const double sr    = getSampleRate();
 
@@ -172,6 +274,11 @@ public:
         if (mpeRampActive || mpeBendRatio != 1.0 || noteGainOn || mpeForceSegments)
         {
             if (renderMpeSegments (buffer, startSample, numSamples, sr, gainScale))
+                return;
+        }
+        else if (ramping())
+        {
+            if (renderSamples<true> (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
                 return;
         }
         else if (renderSamples (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
@@ -213,7 +320,64 @@ public:
         pitchEnvelope.setParameters (p);
     }
 
+    // A sustain change while the note sounds: the envelope takes the new
+    // value at once (a jump in the sustain stage, or the release ending when
+    // the sustain becomes 0), so the difference of the two envelopes' next
+    // values is added to the envelope and moved back to 0 (TwoPoleGlide).
     void setADSRParameters (const juce::ADSR::Parameters& p) { oscEnv.setParameters (p); }
+
+    // The processor calls this instead when the block's sustain differs from
+    // the last block's.
+    void setADSRParametersSustainChanged (const juce::ADSR::Parameters& p)
+    {
+        if (juce::exactlyEqual (p.sustain, oscEnv.getParameters().sustain) || ! blockCtx->rampsAllowed || ! isVoiceActive())
+            oscEnv.setParameters (p);
+        else
+            changeAmpSustain (p);
+    }
+
+    RDH_NOINLINE void changeAmpSustain (const juce::ADSR::Parameters& p) noexcept
+    {
+        ampOldCopy = oscEnv;
+        juce::ADSR before = oscEnv;
+        oscEnv.setParameters (p);
+        juce::ADSR after = oscEnv;
+        ampLastDelta = (double) before.getNextSample() - (double) after.getNextSample();
+        ampCorr.offset (ampLastDelta);
+        ampCorrFresh = true;
+    }
+
+    // The processor's per-block context, set once (see VoiceBlockContext).
+    void setBlockContextSource (const VoiceBlockContext* c) noexcept { blockCtx = c != nullptr ? c : &noBlockContext; }
+
+    // At a zero-output switch and when preparing: every correction ends.
+    void endRamps() noexcept
+    {
+        ampCorr.stop();
+        ampCorrFresh = false;
+        fenvCorr.stop();
+        fenvCorrFresh = false;
+        corrF.stop();
+        corrQ.stop();
+        fineUntil = moveUntil = 0;
+        if (filterMoving && filterMoveLegacy)
+            for (auto& fl : iirFilter) fl.setCoefficients (legFinal());
+        else if (filterMoving && dfWarm >= 2)
+            iirFilter[0].setCoefficients (juce::IIRCoefficients (dfC[0], dfC[1], dfC[2], 1.0, dfC[3], dfC[4]));
+        filterMoving = false;
+    }
+
+    // Re-preparing at the same sample rate (the synthesiser does not pass it
+    // on): every correction ends, a filter move hands its state back.
+    void finishRampsKeepingState() noexcept
+    {
+        ampCorr.stop();
+        ampCorrFresh = false;
+        fenvCorr.stop();
+        fenvCorrFresh = false;
+        finishFilterMove();
+        legPos = -1;
+    }
 
     void setFilterCoefficients (const juce::IIRCoefficients& c)
     {
@@ -223,7 +387,86 @@ public:
     //==========================================================================
     // Modulation setters (called from processBlock each block, RT-safe)
     //==========================================================================
+    // As the amp envelope's sustain (setADSRParameters), for the filter
+    // envelope while the voice filter path is on.
     void setFilterEnvParams (const juce::ADSR::Parameters& p) { filterEnv.setParameters (p); }
+
+    // `pathOn`: the voice filter path in this block (the voice's own flag is
+    // still the last block's: the filter target is set after the envelope).
+    void setFilterEnvParamsSustainChanged (const juce::ADSR::Parameters& p, bool pathOn)
+    {
+        if (juce::exactlyEqual (p.sustain, filterEnv.getParameters().sustain) || ! blockCtx->rampsAllowed || ! pathOn || ! isVoiceActive())
+            filterEnv.setParameters (p);
+        else
+            changeFilterEnvSustain (p);
+    }
+
+    RDH_NOINLINE void changeFilterEnvSustain (const juce::ADSR::Parameters& p) noexcept
+    {
+        fenvOldCopy = filterEnv;
+        juce::ADSR before = filterEnv;
+        filterEnv.setParameters (p);
+        juce::ADSR after = filterEnv;
+        fenvLastDelta = (double) before.getNextSample() - (double) after.getNextSample();
+        fenvCorr.offset (fenvLastDelta);
+        fenvCorrFresh = true;
+        beginFilterMove (false);
+    }
+
+
+    // The legacy path's coefficients changed (the processor's filterChanged).
+    // `glide`: the processor moves them (the voice joins in renderNextBlock if
+    // it sounds). `leaving`: the voice filter path just ended; a sounding voice
+    // moves from its coefficients to the legacy ones by its own correction.
+    void setLegacyCoefficients (const juce::IIRCoefficients& c, bool glide, bool leaving)
+    {
+        const bool sounding = blockCtx->rampsAllowed && isVoiceActive();
+        if (glide && sounding)
+            return;
+        if (leaving && sounding && blockCtx->legacy != nullptr)
+        {
+            moveToLegacyPath();
+            return;
+        }
+        if (filterMoving)
+            finishFilterMove();
+        for (auto& fl : iirFilter) fl.setCoefficients (c);
+    }
+
+    // A filter parameter changed while the voice filter path is on (or the
+    // path just began), after the block's filter setters: a sounding voice
+    // moves from the coefficients it uses to the new values by a correction.
+    // `jumpBase`: the cutoff parameter changed or the path began, so the base
+    // cutoff is set to its target at once (the correction does the ramp).
+    // `egStarts`: the filter envelope amount left 0, so the envelope, stopped
+    // until now, starts its attack; its motion is drawn with coefficients every
+    // 4 samples for the attack time plus 20 ms.
+    void beginVoiceFilterMove (bool jumpBase, bool egStarts) noexcept
+    {
+        if (! blockCtx->rampsAllowed || ! isVoiceActive() || ! voiceFilterPath)
+            return;
+        double f0, q0;
+        currentFQ (f0, q0);
+        if (jumpBase)
+            cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
+        voiceBase = cutoffSmoothed.getCurrentValue();
+        juce::ADSR e = filterEnv;
+        const float fenv = e.getNextSample() + (float) fenvCorr.s2;
+        const double sr = getSampleRate();
+        const double eff = juce::jlimit (20.0, sr * 0.49, (double) (voiceBase * std::exp2f (fenv * filterEnvAmount * 7.0f)));
+        corrF.offset (std::log2 (f0) - std::log2 (eff) - corrF.s2);
+        corrQ.offset (std::log2 (q0) - std::log2 ((double) resoTarget) - corrQ.s2);
+        if (egStarts)
+        {
+            // Fine updates for the attack, then every 16 samples until the
+            // envelope has reached its sustain (drawing the decay with the
+            // normal 64-sample transposed form would leave a click).
+            const auto ep = filterEnv.getParameters();
+            fineUntil = blockCtx->pos + (std::int64_t) std::ceil ((ep.attack + 0.02) * sr);
+            moveUntil = blockCtx->pos + (std::int64_t) std::ceil ((ep.attack + ep.decay) * sr);
+        }
+        beginFilterMove (false);
+    }
     void setFilterEnvAmount (float a)                          { filterEnvAmount = a; }
     void setPitchModFactor  (double f)                         { pitchModFactor = f; }
 
@@ -309,6 +552,18 @@ public:
         return s;
     }
     void seedNoiseForTesting (std::uint64_t seed) noexcept { noiseGen.seedForTesting (seed); }
+    // The parameter-change moves under way ("" when none).
+    juce::String describeRamps() const
+    {
+        if (! ampCorr.active && ! fenvCorr.active && ! filterMoving)
+            return {};
+        return juce::String ("amp=") + (ampCorr.active ? "1:" : "0:") + juce::String (ampCorr.s2, 6)
+             + " fenv=" + (fenvCorr.active ? "1:" : "0:") + juce::String (fenvCorr.s2, 6)
+             + " filt=" + (filterMoving ? (filterMoveLegacy ? "legacy" : "voice") : "off") + ":" + juce::String (dfWarm)
+             + " corr=" + juce::String (corrF.s2, 5) + "," + juce::String (corrQ.s2, 5)
+             + " leg=" + juce::String (legF.s2, 5) + "," + juce::String (legQ.s2, 5)
+             + " fine=" + juce::String ((juce::int64) fineUntil) + " until=" + juce::String ((juce::int64) moveUntil);
+    }
    #endif
 
     // Offline diagnostics (read-only): whether a note is assigned, whether any
@@ -322,14 +577,16 @@ public:
     }
 
     //==========================================================================
-    // CPU auto reduce: fade this voice out over 5 ms, then stop it (audio
+    // CPU auto reduce: fade this voice out over 5 ms (raised cosine), then stop it (audio
     // thread). A new note, a hard stop or the envelopes ending clear the fade;
     // a note-off during the fade starts the release and the fade goes on.
     void beginFadeOut() noexcept
     {
         if (fadeLeft > 0 || getCurrentlyPlayingNote() < 0)
             return;
-        fadeLength = juce::jmax (1, (int) std::lround (0.005 * getSampleRate()));
+        if (fadeGain.size() < 2)   // not prepared
+            return;
+        fadeLength = juce::jlimit (1, (int) fadeGain.size() - 1, (int) std::lround (0.005 * getSampleRate()));
         fadeLeft   = fadeLength;
     }
 
@@ -480,6 +737,7 @@ private:
     // target from targetStart; absStart is the same position in the block
     // (fade log). Returns true when an auto reduce fade ended and stopped the
     // voice.
+    template <bool Ramping = false>
     RDH_NOINLINE bool renderSamples (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
                                      double sr, double baseF, float gainScale) noexcept
     {
@@ -514,10 +772,13 @@ private:
             }
 
             // --- OSC gain envelope ---
-            const float envVal = oscEnv.getNextSample();
+            float envVal = oscEnv.getNextSample();
+            if constexpr (Ramping)
+                if (ampCorr.active)
+                    envVal += (float) ampCorr.step();
 
             // --- FM (NOT multiplied by gainScale or oscEnv; has its own EG) ---
-            const float fmSamp = fmEngine.processSample();
+            const float fmSamp = Ramping ? fmEngine.template processSample<1>() : fmEngine.template processSample<0>();
 
             // --- Noise ---
             const float noiseRaw      = noiseGen.processSample();
@@ -532,6 +793,18 @@ private:
                                    + fmSamp
                                    + noiseToFilter;
 
+            float filtered = 0.0f;
+            bool  moved    = false;
+            if constexpr (Ramping)
+            {
+                if (filterMoving)
+                {
+                    filtered = filterMoveSample (toFilter, absStart + i, sr);
+                    moved = true;
+                }
+            }
+            if (! moved)
+            {
             // Per-64-sample coefficient path (FilterEnv / matrix Cutoff-Reso).
             // Default (voiceFilterPath == false) skips everything → legacy
             // processor-side coefficients stay in charge, output bit-exact.
@@ -549,19 +822,22 @@ private:
                 if (++filterSubCount >= 64) filterSubCount = 0;
             }
 
-            const float filtered = iirFilter[0].processSingleSampleRaw (toFilter);
+            filtered = iirFilter[0].processSingleSampleRaw (toFilter);
+            }
 
             // Noise direct-out bypasses filter
             float finalOut = filtered + noiseDirect;
 
-            // Auto reduce fade-out: gain (L - j) / L on its j-th sample, then
-            // the voice stops. Voices that are not fading are not multiplied.
+            // Auto reduce fade-out: a raised cosine, gain 0.5 (1 + cos (pi j / L))
+            // on its j-th sample, then the voice stops (a linear fade of the same
+            // length leaves an audible click on loud notes). Voices that are not
+            // fading are not multiplied.
             bool fadeDone = false;
             if (fadeLeft > 0)
             {
                 if (fadeLeft == fadeLength)
                     logFade (true, absStart + i);
-                finalOut *= (float) fadeLeft / (float) fadeLength;
+                finalOut *= fadeGain[(size_t) fadeLeft];
                 fadeDone = (--fadeLeft == 0);
             }
 
@@ -620,8 +896,9 @@ private:
                 std::fill (noteWork.begin(), noteWork.begin() + len, 0.0f);
                 float* workChannels[1] = { noteWork.data() };
                 juce::AudioBuffer<float> work (workChannels, 1, len);
-                const bool ended = renderSamples (work, 0, len, startSample + done, sr,
-                                                  baseFreqHz * pitchModFactor * r, gainScale);
+                const bool ended = ramping()
+                                 ? renderSamples<true> (work, 0, len, startSample + done, sr, baseFreqHz * pitchModFactor * r, gainScale)
+                                 : renderSamples (work, 0, len, startSample + done, sr, baseFreqHz * pitchModFactor * r, gainScale);
                 if (noteGainPos >= mpeRampLength)          // settled: one gain for the segment
                 {
                     for (int i = 0; i < len; ++i)
@@ -650,8 +927,10 @@ private:
                 if (ended)
                     return true;
             }
-            else if (renderSamples (buffer, startSample + done, len, startSample + done, sr,
-                                    baseFreqHz * pitchModFactor * r, gainScale))
+            else if (ramping() ? renderSamples<true> (buffer, startSample + done, len, startSample + done, sr,
+                                                      baseFreqHz * pitchModFactor * r, gainScale)
+                               : renderSamples (buffer, startSample + done, len, startSample + done, sr,
+                                                baseFreqHz * pitchModFactor * r, gainScale))
             {
                 return true;
             }
@@ -794,6 +1073,8 @@ private:
         if (fadeLeft > 0)
             logFade (false, offset);
         fadeLeft = 0;
+        fenvCorr.stop();
+        finishFilterMove();
         clearCurrentNote();
     }
 
@@ -815,7 +1096,204 @@ private:
     {
         return oscEnv.isActive()
             || fmEngine.isActive()
-            || (noiseGen.isEnabled() && noiseGen.isActive());
+            || (noiseGen.isEnabled() && noiseGen.isActive())
+            || ampCorr.active;   // a sustain correction still moving: the note is not over
+    }
+
+    // A correction or move is under way: the block is drawn by renderSamples<true>.
+    bool ramping() const noexcept { return ampCorr.active || fenvCorr.active || filterMoving; }
+
+    //==========================================================================
+    // Filter moves (parameter changes while the note sounds). While the
+    // coefficients move the voice filter runs as direct form I (state = the
+    // last two inputs and outputs): for content well below the cutoff its
+    // output barely jumps when the coefficients change, unlike the transposed
+    // form whose state belongs to the old coefficients.
+    void beginFilterMove (bool legacyKind) noexcept
+    {
+        if (! filterMoving)
+        {
+            filterMoving = true;
+            dfWarm = 0;
+            // The base cutoff of the coefficients in use: the normal path took it
+            // with skip (64) at its last 64-sample boundary.
+            voiceBase = cutoffSmoothed.getCurrentValue();
+        }
+        filterMoveLegacy = legacyKind;
+    }
+
+    // From the coefficients in use to the legacy path's values by the voice's
+    // own correction (the voice filter path just ended).
+    void moveToLegacyPath() noexcept
+    {
+        if (blockCtx->legacy == nullptr)
+        {
+            finishFilterMove();
+            return;
+        }
+        double f0, q0;
+        currentFQ (f0, q0);
+        fenvCorr.stop();   // the filter envelope stops mattering on the legacy path
+        fineUntil = moveUntil = 0;
+        legF = blockCtx->legacy->f;
+        legQ = blockCtx->legacy->q;
+        legPos = blockCtx->pos;
+        corrF.offset (std::log2 (f0) - legF.s2 - corrF.s2);
+        corrQ.offset (std::log2 (q0) - legQ.s2 - corrQ.s2);
+        beginFilterMove (true);
+    }
+
+    void beginLegacyMove (int startSample) noexcept
+    {
+        legF = blockCtx->legacy->f;
+        legQ = blockCtx->legacy->q;
+        legPos = blockCtx->pos;
+        for (std::int64_t p = blockCtx->pos; p < blockCtx->pos + startSample; ++p)   // a note that starts within the block
+            if ((p & 15) == 0)
+            {
+                if (legF.active) legF.step();
+                if (legQ.active) legQ.step();
+            }
+        beginFilterMove (true);
+    }
+
+    juce::IIRCoefficients legFinal() const noexcept { return blockCtx->legacy != nullptr ? blockCtx->legacy->target : iirFilter[0].getCoefficients(); }
+
+    // The cutoff and Q of the coefficients in use (inverse of makeLowPass).
+    void currentFQ (double& f, double& q) const noexcept
+    {
+        float c[5];
+        if (filterMoving && dfWarm >= 2)
+            std::copy (dfC, dfC + 5, c);
+        else
+        {
+            const auto now = iirFilter[0].getCoefficients();
+            std::copy (now.coefficients, now.coefficients + 5, c);
+        }
+        const double k  = juce::jmax (1.0e-12, (double) c[0]);
+        const double n2 = juce::jmax (1.0e-12, 1.0 - (double) c[3] / (2.0 * k));
+        const double n  = std::sqrt (n2);
+        const double nq = juce::jmax (1.0e-12, 1.0 / k - 1.0 - n2);   // n / Q
+        const double sr = getSampleRate();
+        f = juce::jlimit (20.0, sr * 0.49, std::atan (1.0 / n) * sr / juce::MathConstants<double>::pi);
+        q = juce::jlimit (0.1, 10.0, n / nq);
+    }
+
+    // Ends a move where it stands: the transposed form takes the direct form's
+    // state with the coefficients (the legacy path's exact ones, or those in use).
+    void finishFilterMove() noexcept
+    {
+        if (! filterMoving)
+            return;
+        filterMoving = false;
+        corrF.stop();
+        corrQ.stop();
+        fineUntil = moveUntil = 0;
+        if (dfWarm < 2)
+        {
+            if (filterMoveLegacy)
+                for (auto& fl : iirFilter) fl.setCoefficients (legFinal());
+            return;
+        }
+        if (filterMoveLegacy)
+            iirFilter[0].setCoefficients (legFinal());
+        else
+            iirFilter[0].setCoefficients (juce::IIRCoefficients (dfC[0], dfC[1], dfC[2], 1.0, dfC[3], dfC[4]));
+        handBackState();
+    }
+
+    void handBackState() noexcept
+    {
+        const auto now = iirFilter[0].getCoefficients();
+        const float* c = now.coefficients;
+        iirFilter[0].setState (c[1] * dfX1 + c[2] * dfX2 - c[3] * dfY1 - c[4] * dfY2,
+                               c[2] * dfX1 - c[4] * dfY1);
+    }
+
+    // One sample of the voice filter during a move (posInBlock: the sample's
+    // position in the block).
+    float filterMoveSample (float x, int posInBlock, double sr) noexcept
+    {
+        const std::int64_t pos = blockCtx->pos + posInBlock;
+        float fenv = 0.0f;
+        bool  boundary = false;
+        if (voiceFilterPath)   // the envelope and the base cutoff advance as in the normal path
+        {
+            fenv = filterEnv.getNextSample();
+            if (fenvCorr.active)
+                fenv += (float) fenvCorr.step();
+            if (filterSubCount == 0)
+            {
+                voiceBase = cutoffSmoothed.skip (64);
+                boundary = true;
+            }
+            if (++filterSubCount >= 64) filterSubCount = 0;
+        }
+        if ((pos & 15) == 0)
+        {
+            if (filterMoveLegacy)
+            {
+                if (legF.active) legF.step();
+                if (legQ.active) legQ.step();
+            }
+            if (corrF.active) corrF.step();
+            if (corrQ.active) corrQ.step();
+        }
+
+        if (dfWarm < 2)   // entering: two samples as the transposed form, collecting the history
+        {
+            const float y = iirFilter[0].processSingleSampleRaw (x);
+            dfX2 = dfX1; dfX1 = x; dfY2 = dfY1; dfY1 = y;
+            if (++dfWarm == 2)
+            {
+                const auto now = iirFilter[0].getCoefficients();
+                std::copy (now.coefficients, now.coefficients + 5, dfC);
+                dfFirst = true;
+            }
+            return y;
+        }
+
+        const bool settled = ! corrF.active && ! corrQ.active && ! fenvCorr.active && pos >= fineUntil && pos >= moveUntil
+                          && ! (filterMoveLegacy && (legF.active || legQ.active));
+        if (settled && (filterMoveLegacy || boundary))
+        {
+            // Land on the exact coefficients (the processor's, or the normal
+            // path's at this 64-sample boundary) and hand the state back.
+            if (filterMoveLegacy)
+                iirFilter[0].setCoefficients (legFinal());
+            else
+                iirFilter[0].setCoefficients (juce::IIRCoefficients::makeLowPass (
+                    sr, juce::jlimit (20.0f, (float) (sr * 0.49), voiceBase * std::exp2f (fenv * filterEnvAmount * 7.0f)), resoTarget));
+            handBackState();
+            filterMoving = false;
+            fineUntil = moveUntil = 0;
+            return iirFilter[0].processSingleSampleRaw (x);
+        }
+
+        const int period = pos < fineUntil ? 4 : 16;
+        if (dfFirst || (pos % period) == 0)
+        {
+            dfFirst = false;
+            double lf, lq;
+            if (filterMoveLegacy)
+            {
+                lf = legF.s2;
+                lq = legQ.s2;
+            }
+            else
+            {
+                lf = std::log2 ((double) juce::jlimit (20.0f, (float) (sr * 0.49), voiceBase * std::exp2f (fenv * filterEnvAmount * 7.0f)));
+                lq = std::log2 ((double) resoTarget);
+            }
+            const double fq = juce::jlimit (20.0, sr * 0.49, std::exp2 (lf + corrF.s2));
+            const double qq = juce::jlimit (0.1, 10.0, std::exp2 (lq + corrQ.s2));
+            const auto c = juce::IIRCoefficients::makeLowPass (sr, fq, qq);
+            std::copy (c.coefficients, c.coefficients + 5, dfC);
+        }
+        float y = dfC[0] * x + dfC[1] * dfX1 + dfC[2] * dfX2 - dfC[3] * dfY1 - dfC[4] * dfY2;
+        JUCE_SNAP_TO_ZERO (y);
+        dfX2 = dfX1; dfX1 = x; dfY2 = dfY1; dfY1 = y;
+        return y;
     }
 
     //==========================================================================
@@ -857,7 +1335,7 @@ private:
 
     juce::ADSR      oscEnv;
     juce::ADSR      pitchEnvelope;
-    juce::IIRFilter iirFilter[1];
+    RdhIIRFilter    iirFilter[1];
 
     // Modulation state. filterEnv is a modulation EG —
     // deliberately NOT part of anyEnvelopeActive(): it produces no gain, so a
@@ -931,4 +1409,31 @@ private:
     float  noteGainTarget = 1.0f;
     int    noteGainPos    = 221;     // samples of the current move done (>= L: settled)
     std::array<float, 16> noteWork {};
+
+    // Parameter changes while the note sounds; after the existing members so
+    // that their layout stays as it was.
+    static inline const VoiceBlockContext noBlockContext {};
+    const VoiceBlockContext* blockCtx = &noBlockContext;
+    rdh::synth::TwoPoleGlide ampCorr;   // added to the amp envelope, moved to 0
+    juce::ADSR ampOldCopy;              // the envelope with the old values, kept until the block's first sample
+    double ampLastDelta = 0.0;
+    bool   ampCorrFresh = false;        // a correction began in this block, nothing drawn yet
+    rdh::synth::TwoPoleGlide fenvCorr;  // the same for the filter envelope (voice filter path)
+    juce::ADSR fenvOldCopy;
+    double fenvLastDelta = 0.0;
+    bool   fenvCorrFresh = false;
+    // Filter moves: direct form I state and coefficients, the legacy move's
+    // copies, the voice's own log2 corrections, and positions.
+    bool   filterMoving = false, filterMoveLegacy = false, dfFirst = false;
+    int    dfWarm = 0;
+    float  dfX1 = 0.0f, dfX2 = 0.0f, dfY1 = 0.0f, dfY2 = 0.0f;
+    float  dfC[5] = {};
+    rdh::synth::TwoPoleGlide legF, legQ, corrF, corrQ;
+    std::int64_t legPos = -1, fineUntil = 0, moveUntil = 0;
+    float  voiceBase = 8000.0f;
+    // The auto reduce fade's gains by samples left, 0.5 - 0.5 cos (pi k / L)
+    // for k = 0..L, made when preparing: the voice loop only reads them (a
+    // library call or extra arithmetic there changed how the compiler laid
+    // out the loop, +1 to +3% instructions for every voice).
+    std::vector<float> fadeGain;
 };

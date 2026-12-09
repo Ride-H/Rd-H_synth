@@ -511,10 +511,16 @@ private:
 
 public:
     // Returns one audio-rate output sample (oversampled internally).
+    // Copy 1 is the same code for the voice's parameter-move loop: a separate
+    // instance, so that copy 0 (and its slow path) keep the voice's normal loop
+    // as their only caller. Link-time-optimised builds inline them into that
+    // loop only then; with two callers they stayed out of line (about +12%
+    // instructions for an oscillator-only sound).
+    template <int Copy = 0>
     float processSample() noexcept
     {
         if (! enabled) return 0.0f;
-        if (egMode != EgMode::Adsr || switchState != SwitchState::Steady || envSteps != 1) return processSampleSlow();
+        if (egMode != EgMode::Adsr || switchState != SwitchState::Steady || envSteps != 1) return processSampleSlow<Copy>();
         float acc = 0.0f;
         for (int k = 0; k < osRatio; ++k)
         {
@@ -579,6 +585,7 @@ private:
     // from another operator, scaled by LOOP_FEEDBACK_SCALE) and each operator's
     // own feedback, both only possible in the DX7 set. With the operator
     // feedback at 0 and no loop, the arithmetic is the original one.
+    template <int Copy>
     float processSampleSlow() noexcept
     {
         // Under auto reduce (envSteps > 1) a separate, never inlined copy runs.
@@ -588,12 +595,12 @@ private:
         // builds.
         if (envSteps != 1)
             return processSampleReduced();
-        return processSampleSlowImpl<false>();
+        return processSampleSlowImpl<false, Copy>();
     }
 
-    RDH_NOINLINE float processSampleReduced() noexcept { return processSampleSlowImpl<true>(); }
+    RDH_NOINLINE float processSampleReduced() noexcept { return processSampleSlowImpl<true, 0>(); }
 
-    template <bool reduced>
+    template <bool reduced, int Copy>
     float processSampleSlowImpl() noexcept
     {
         ++slowSamples;
