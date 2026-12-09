@@ -19,7 +19,9 @@
 #include "be/dsp/LFO.h"
 #include "be/dsp/ModMatrix.h"
 #include "be/AutoReduce.h"
+#include "be/PresetLoad.h"
 #include <array>
+#include <functional>
 
 // The simulated-load entry points exist only for the offline renderer. The
 // plugin targets define the JucePlugin_Build_* macros (to 0 or 1), the
@@ -31,6 +33,7 @@
 
 //==============================================================================
 class RdhSynthAudioProcessor : public juce::AudioProcessor,
+                               public  PresetLoadTarget,
                                private juce::ValueTree::Listener
 {
 public:
@@ -69,6 +72,14 @@ public:
     //==========================================================================
     void getStateInformation (juce::MemoryBlock& destData)              override;
     void setStateInformation (const void* data, int sizeInBytes)        override;
+
+    // Preset loads (PresetLoad.h). Message thread or a host thread; loads may
+    // nest. The number of loads in progress goes up before the generation,
+    // and down before the generation moves again, so the audio thread (which
+    // reads the generation first) sees any load that began or ended between
+    // two of its reads.
+    void beginPresetLoad() noexcept override { loadDepth.fetch_add (1); loadGen.fetch_add (1); }
+    void endPresetLoad()   noexcept override { loadDepth.fetch_sub (1); loadGen.fetch_add (1); }
 
     // Persist the current preset name in the processor (apvts state)
     // so the editor can restore the displayed name on reopen (the name otherwise
@@ -149,6 +160,22 @@ public:
     // Defined out of line so a plugin binary can be checked for their symbols.
     void setSimulatedLoadForTesting (double load) noexcept;
     void setSimulatedLoadByStageForTesting (const double* perStage) noexcept;
+
+    // Preset switching (renderer): called in the middle of the parameter read
+    // (after the oscillators and the pitch envelope; before the cutoff, the
+    // volume, the amp envelope and FM).
+    std::function<void()> presetSwitchMidReadHook;
+    // Compute the fade gains but do not apply them.
+    void setPresetSwitchGainOffForTesting (bool off) noexcept;
+    // When set, every block's per-sample fade gains are appended (1 outside fades).
+    void setPresetSwitchGainLogForTesting (std::vector<float>* log) noexcept;
+    // The last block: state at its start, fade position, the two reads of the
+    // generation and the load count, whether a commit was tried / made.
+    juce::String tracePresetSwitch() const;
+    // Every voice's settings: waveforms, amp envelope, filter coefficients, FM.
+    juce::StringArray describeVoiceSettings() const;
+    // Deterministic noise (renderer): voice i gets seed + i.
+    void seedNoiseForTesting (std::uint64_t seed) noexcept;
    #endif
 
     //==========================================================================
@@ -209,6 +236,76 @@ private:
     };
     ParamPtrs pp;
     void resolveParamPtrs();
+
+    //==========================================================================
+    // One block's parameter values. renderBlock reads the APVTS into the spare
+    // copy without touching any other state, then makes it the committed one;
+    // everything after that (MPE, LFOs, matrix, note context, filter caches,
+    // voice settings) uses the committed copy only. Values the current code
+    // reads under a condition are read under the same condition here, and a
+    // field left unread is not used for that block.
+    struct BlockParams
+    {
+        int   waveType = 0, waveType2 = 0, waveType3 = 0;
+        bool  osc2On = false, osc3On = false;
+        int   unisonN = 1;
+        float unisonDet = 0.0f, pitchAmt = 0.0f, pitchAtk = 0.0f;
+        float cutoff = 20000.0f, resonance = 0.707f, volume = 0.7f;
+        juce::ADSR::Parameters adsr;
+
+        bool  fmEnable = false;
+        float fmOutLevel = 0.0f;
+        int   fmAlgo = 0;
+        float fmFeedback = 0.0f;
+        rdh::synth::FMEngine::AlgoSet fmSet {};
+        rdh::synth::OperatorParams opp[rdh::synth::FMEngine::MAX_OPERATORS];
+        rdh::synth::FMEngine::OperatorEgExtras egx[rdh::synth::FMEngine::MAX_OPERATORS];   // DX7 set only
+        float opFb[rdh::synth::FMEngine::MAX_OPERATORS] = {};                               // DX7 set only
+
+        bool  noiseEnable = false;
+        int   noiseType = 0;
+        float noiseLevel = 0.0f, noiseFltSend = 0.0f, noiseDirOut = 0.0f;
+        float noiseEGAtk = 0.0f, noiseEGDec = 0.0f, noiseEGSus = 0.0f, noiseEGRel = 0.0f;
+
+        juce::ADSR::Parameters fenv;
+        float fenvAmount = 0.0f;
+
+        bool  slotActive = false;
+        float lfo[2][5] = {};       // rate, depth, wave, phase, sync — while a slot is enabled
+        float slot[16][5] = {};     // source, dest, amount, curve, enable — while a slot is enabled
+        bool  lfoRetrig[2] = {};
+
+        bool  mpeOn = false;
+        int   mpeRange = 48;
+    };
+    BlockParams blockParams[2];
+    int         committedParams = 0;
+    void readBlockParams (BlockParams&) const noexcept;
+
+    //==========================================================================
+    // Preset switching. The two atomics are written by preset
+    // loads; everything else belongs to the audio thread.
+    std::atomic<int>           loadDepth { 0 };   // loads in progress
+    std::atomic<std::uint32_t> loadGen   { 0 };   // moves at every begin and end
+    enum class SwitchState { Normal, FadeOut, Hold, FadeIn };
+    SwitchState   switchState  = SwitchState::Normal;
+    std::uint32_t committedGen = 0;      // generation of the committed values
+    std::uint32_t timedOutGen  = 0;      // a generation that waited too long
+    bool          timedOutSet  = false;
+    int           fadeLength   = 441;    // 10 ms
+    int           fadePos      = 0;      // samples into the current fade
+    int           waitSamples  = 0;      // hold, or a silent wait for the load to end
+    int           waitLimit    = 8820;   // 200 ms
+    bool          zeroSwitchPending = false;   // prepareToPlay committed at zero: finish it in the next block
+    bool anyVoiceActive() const noexcept;
+    void applyPresetSwitchGain (juce::AudioBuffer<float>&, SwitchState state) noexcept;
+   #if RDH_TEST_HOOKS
+    bool                presetSwitchGainOff = false;
+    std::vector<float>* presetSwitchGainLog = nullptr;
+    struct SwitchTrace { SwitchState state = SwitchState::Normal; int fadePos = 0; std::uint32_t g1 = 0, g2 = 0;
+                         int d1 = 0, d2 = 0; bool tried = false, committed = false, atZero = false; };
+    SwitchTrace switchTrace;
+   #endif
 
     // The schema property is mirrored into an atomic so the audio thread never
     // reads the state tree. Listening on the tree covers every load path

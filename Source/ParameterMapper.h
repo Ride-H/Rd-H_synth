@@ -1,13 +1,15 @@
 /*
   ==============================================================================
     ParameterMapper.h
-    Maps AudioAnalyzer results to synthesizer parameter values.
-    Pure stateless logic – no audio I/O, no allocation.
+    Maps AudioAnalyzer results to synthesizer parameter values (stateless),
+    and writes them to the parameters as one marked load (applyToState).
   ==============================================================================
 */
 
 #pragma once
+#include <JuceHeader.h>
 #include "be/AudioAnalyzer.h"
+#include "be/PresetLoad.h"
 
 //==============================================================================
 struct MappedParameters
@@ -64,6 +66,27 @@ public:
             p.noteNumber = 60; // C4 default
 
         return p;
+    }
+
+    // AI MATCH's APPLY: the seven values go to the parameters as one marked
+    // load (PresetLoad.h), so a sounding note switches at the fade's silent
+    // point like a preset. Not GUI code, so the offline renderer can call it.
+    static void applyToState (juce::AudioProcessorValueTreeState& apvts, const MappedParameters& m, PresetLoadTarget* target)
+    {
+        const ScopedPresetLoad load (target);
+        auto setParam = [&] (const char* id, float rawVal)
+        {
+            if (auto* p = apvts.getParameter (id))
+                p->setValueNotifyingHost (p->convertTo0to1 (rawVal));
+        };
+        if (auto* p = apvts.getParameter ("waveType"))
+            p->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, (float) m.waveType / 3.0f));
+        setParam ("filterCutoff",    m.filterCutoff);
+        setParam ("filterResonance", m.filterResonance);
+        setParam ("attack",          m.attack);
+        setParam ("decay",           m.decay);
+        setParam ("sustain",         m.sustain);
+        setParam ("release",         m.release);
     }
 
 private:

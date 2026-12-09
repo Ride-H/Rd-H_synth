@@ -44,7 +44,10 @@ cmake --build build --target RdhRender --parallel
     [--raw-f32 <path>] [--notes N --stagger S [--hold H]] [--event <frac> <id> <value>] [--dump-voices] \
     [--midi <frac> noteon|noteoff <note> <vel>] [--midi <frac> cc <num> <value>] [--realtime] [--trace-stage] \
     [--midi2 <pos> <ch> <kind> <a> <b>] [--rpn|--nrpn <pos> <ch> <number> <msb> <lsb|->] [--pb-sweep <every> <first-ch> <last-ch>] \
-    [--set <id> <value>] [--builtin <n>] [--trace-mpe] [--force-segments] [--count-alloc] [--trace-builtin]
+    [--set <id> <value>] [--builtin <n>] [--trace-mpe] [--force-segments] [--count-alloc] [--trace-builtin] \
+    [--midbuiltin <n>] [--midstate <file>] [--midaimatch <7 values>] [--midload-split <preset> <ms>] \
+    [--load-during-read <preset> <ms>] [--load-begin-only <preset> [--load-end-at <ms>]] [--test-load-at <ms>] [--prepare-at <ms>] \
+    [--trace-fade] [--fade-gain-off] [--fade-gain-f32 <file>] [--trace-voice-params] [--noise-seed <n>]
 ./build/RdhRender_artefacts/Release/RdhRender --dump-dx7      # DX7 アルゴリズム表（接続・キャリア・フィードバックの入口と出口）を出力
 ./build/RdhRender_artefacts/Release/RdhRender --list-params   # 全パラメーターの ID・既定値・バージョンヒント、選択肢の名前、MPE 対応の名乗り
 ```
@@ -70,6 +73,13 @@ cmake --build build --target RdhRender --parallel
 | `--force-segments` | ベンドが一定でも全ボイスを 16 サンプルの区間で描く（区間の経路のビット一致の確認用。テスト用のビルド） |
 | `--count-alloc` | オーディオ処理（processBlock）の中のメモリ確保の回数を出力（テスト用のビルド） |
 | `--trace-builtin` | `--builtin` が書いたパラメーターを順に出力（テスト用のビルド） |
+| `--midbuiltin <n>` / `--midstate <file>` / `--midaimatch <波形> <カットオフ> <レゾナンス> <A> <D> <S> <R>` | 全長の 30% の位置から始まるブロックで、内蔵プリセット n の読み込み（FACTORY と同じ経路）・ファイルをホストの状態として読み込み（MPE の設定は状態のものになる）・AI MATCH の APPLY と同じ 7 個の書き込みを行う（`--midload` と違い 80% の読み直しはしない。テスト用のビルド） |
+| `--midload-split <preset> <ms>` / `--load-during-read <preset> <ms>` / `--load-begin-only <preset> [--load-end-at <ms>]` | 読み込みを途中の状態で止める試験: 半分を書いて <ms> 後に残りを書いて終える・パラメーターの読み取りの途中で読み込みを始めて全部書き <ms> 後に終える・始めて書いたまま終えない（テスト用のビルド） |
+| `--test-load-at <ms>` / `--prepare-at <ms>` | 上の試験の読み込みを始める位置を 30% から <ms> ずらす・30% から <ms> 後に prepareToPlay を呼び直す（テスト用のビルド） |
+| `--trace-fade` | ブロックごとに、発音中のプリセットの切替の状態（下げ中・保持・上げ中、読み込み中の数と世代、確定したか）と、読み込みにかかった時間を出力（テスト用のビルド） |
+| `--fade-gain-off` / `--fade-gain-f32 <file>` | 切替の下げ・上げのゲインを計算するが掛けない・サンプルごとのゲインを float32 で書き出す（テスト用のビルド） |
+| `--trace-voice-params` | 描画後に各ボイスの設定（波形・アンプエンベロープ・フィルター係数・FM・ノイズ）を出力（テスト用のビルド） |
+| `--noise-seed <n>` | ボイス i のノイズの乱数の種を n + i に固定する（ノイズを含む描画の比較用。テスト用のビルド） |
 
 出力に NaN / Inf が含まれる場合は終了コード 2 で失敗します。
 
@@ -102,11 +112,13 @@ cmake --build build --target RdhAutoReduceTest RdhEngineTest --parallel
 ./build/RdhEngineTest_artefacts/Release/RdhEngineTest
 ```
 
-MPE の検証（標準ライブラリのみ・数秒）、極端なピッチで出力が有界であることの検証、ベンドの平滑化と OSC の位相の単体テスト:
+MPE の検証（標準ライブラリのみ・数秒）、極端なピッチで出力が有界であることの検証、発音中のプリセットの切替の検証、
+ベンドの平滑化と OSC の位相の単体テスト:
 
 ```sh
 python3 test_presets/verify_mpe.py ./build/RdhRender_artefacts/Release/RdhRender
 python3 test_presets/verify_osc_range.py ./build/RdhRender_artefacts/Release/RdhRender
+python3 test_presets/verify_preset_switch.py ./build/RdhRender_artefacts/Release/RdhRender
 cmake --build build --target RdhMpeTest --parallel
 ./build/RdhMpeTest_artefacts/Release/RdhMpeTest
 ```

@@ -123,28 +123,7 @@ void AIMatchPanel::applyResult (const AnalysisResult& result)
 {
     auto mapped = ParameterMapper::mapToParameters (result);
     demoNoteNumber = mapped.noteNumber;
-
-    auto& apvts = processor.apvts;
-
-    auto setParam = [&] (const juce::String& id, float rawVal)
-    {
-        if (auto* p = apvts.getParameter (id))
-            p->setValueNotifyingHost (p->convertTo0to1 (rawVal));
-    };
-
-    auto setParamNorm = [&] (const juce::String& id, float normVal)
-    {
-        if (auto* p = apvts.getParameter (id))
-            p->setValueNotifyingHost (juce::jlimit (0.0f, 1.0f, normVal));
-    };
-
-    setParamNorm ("waveType",         (float) mapped.waveType / 3.0f);
-    setParam     ("filterCutoff",      mapped.filterCutoff);
-    setParam     ("filterResonance",   mapped.filterResonance);
-    setParam     ("attack",            mapped.attack);
-    setParam     ("decay",             mapped.decay);
-    setParam     ("sustain",           mapped.sustain);
-    setParam     ("release",           mapped.release);
+    ParameterMapper::applyToState (processor.apvts, mapped, &processor);
 }
 
 //==============================================================================

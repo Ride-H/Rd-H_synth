@@ -12,7 +12,7 @@
 RdhSynthAudioProcessorEditor::RdhSynthAudioProcessorEditor (RdhSynthAudioProcessor& p)
     : AudioProcessorEditor (&p),
       audioProcessor   (p),
-      presetManager    (p.apvts),
+      presetManager    (p.apvts, &p),
       topBar           (),
       bottomBar        (p.apvts),
       simplePanel      (p.apvts),

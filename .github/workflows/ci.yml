@@ -85,6 +85,9 @@ jobs:
       - name: Verify oscillator range (pitch past the sample rate stays bounded)
         run: python3 test_presets/verify_osc_range.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
+      - name: Verify preset switching (no click while notes sound)
+        run: python3 test_presets/verify_preset_switch.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
       - name: Plugin code has no test entry points
         # nm writes to files so that a failing nm stops the step; each file must
         # show a symbol known to be there before its absence check means anything.
@@ -93,7 +96,9 @@ jobs:
           nm ./build-ci/RdhRender_artefacts/Release/RdhRender > render.syms
           nm "./build-ci/RdhSynth_artefacts/Release/libRd-H Synth_SharedCode.a" > plugin.syms
           grep -q getAutoReduceStatus plugin.syms || { echo "plugin code symbols not readable"; exit 1; }
-          for s in setSimulatedLoadForTesting setMpeForceSegments traceMpe writeLog; do
+          for s in setSimulatedLoadForTesting setMpeForceSegments traceMpe writeLog \
+                   setPresetSwitchGainOffForTesting setPresetSwitchGainLogForTesting tracePresetSwitch \
+                   describeVoiceSettings seedNoiseForTesting; do
             grep -q "$s" render.syms || { echo "renderer symbols not readable ($s)"; exit 1; }
             if grep -q "$s" plugin.syms; then
               echo "test entry point $s found in the plugin code"; exit 1
