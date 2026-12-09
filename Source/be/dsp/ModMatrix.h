@@ -153,6 +153,15 @@ public:
         return false;
     }
 
+    // Any live slot (instance or note) on Master Volume.
+    bool touchesVolume() const noexcept
+    {
+        for (const auto& s : slots)
+            if (isLive (s) && s.dest == DstVolume)
+                return true;
+        return false;
+    }
+
     // Any live slot (instance or note) on Cutoff or Reso: the voices own the filter.
     bool touchesFilter() const noexcept
     {

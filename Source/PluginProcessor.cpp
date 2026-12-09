@@ -39,7 +39,10 @@ RdhSynthAudioProcessor::RdhSynthAudioProcessor()
     }
     synth.attachMpe();
     for (auto* v : voiceCache)
+    {
         v->setNoteMatrixContext (&noteCtx);
+        v->setBlockContextSource (&voiceCtx);
+    }
 
     resolveParamPtrs(); // one-time string-ID resolution (never on audio thread)
 
@@ -537,11 +540,22 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     volumeSmoothed.reset (sampleRate, 0.005);
     volumeSmoothed.setCurrentAndTargetValue (
         *apvts.getRawParameterValue ("volume"));
+    volumeGlide.setTiming (0.0025, sampleRate, 1.0e-5);
+    volumeGlide.stop();
+    legacyMove.f.setTiming (0.006, sampleRate / 16.0, 1.0e-4);
+    legacyMove.q.setTiming (0.006, sampleRate / 16.0, 1.0e-4);
+    legacyMove.f.stop();
+    legacyMove.q.stop();
+    runPos = 0;
 
     const auto coeffs = juce::IIRCoefficients::makeLowPass (
                             sampleRate, cachedCutoff, cachedResonance);
+    legacyMove.target = coeffs;
     for (auto* v : voiceCache) // no dynamic_cast
+    {
+        v->finishRampsKeepingState();   // the synthesiser does not reach the voices at an unchanged rate
         v->setFilterCoefficients (coeffs);
+    }
 
     arSampleRate = sampleRate;
     overloadDetector.prepare (sampleRate, rdh::synth::OverloadDetector::windowSamplesFor (sampleRate, samplesPerBlock));
@@ -746,6 +760,32 @@ void RdhSynthAudioProcessor::readBlockParams (BlockParams& b) const noexcept
     b.mpeRange = juce::roundToInt (pp.mpeBendRange->load());
 }
 
+bool RdhSynthAudioProcessor::switchesSound (const BlockParams& o, const BlockParams& n) noexcept
+{
+    if (o.waveType != n.waveType || o.osc2On != n.osc2On || o.osc3On != n.osc3On || o.unisonN != n.unisonN
+        || o.fmEnable != n.fmEnable || o.noiseEnable != n.noiseEnable)
+        return true;
+    // Changes that a sound does not use do not count: the waveform of an
+    // oscillator that is off before and after, the FM algorithm with FM off,
+    // the noise type with noise off. The algorithm counts within one set
+    // only (the set changes with loads and has its own fade); the original
+    // set plays 4-31 as 0.
+    if ((o.osc2On || n.osc2On) && o.waveType2 != n.waveType2)
+        return true;
+    if ((o.osc3On || n.osc3On) && o.waveType3 != n.waveType3)
+        return true;
+    if ((o.fmEnable || n.fmEnable) && o.fmSet == n.fmSet)
+    {
+        const auto played = [] (const BlockParams& p)
+        {
+            return (p.fmSet == rdh::synth::FMEngine::AlgoSet::Dx7V21 || (p.fmAlgo >= 1 && p.fmAlgo <= 3)) ? p.fmAlgo : 0;
+        };
+        if (played (o) != played (n))
+            return true;
+    }
+    return (o.noiseEnable || n.noiseEnable) && o.noiseType != n.noiseType;
+}
+
 void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
                                            juce::MidiBuffer& midiMessages)
 {
@@ -828,7 +868,25 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         std::atomic_thread_fence (std::memory_order_acquire);
         g2 = loadGen.load();
         d2 = loadDepth.load();
-        if (g2 == g1 && (ignoreDepth || d2 == 0))
+        const bool readOk = g2 == g1 && (ignoreDepth || d2 == 0);
+        // A single parameter change that switches the sound's structure while
+        // voices sound is not taken in the normal state or during a fade-in:
+        // the normal state fades out first and switches at zero; a fade-in
+        // keeps the old values until it ends.
+        const bool holdForSwitch = readOk && ! toFadeIn
+                                && (stateAtStart == SwitchState::Normal || stateAtStart == SwitchState::FadeIn)
+                                && switchesSound (blockParams[committedParams], blockParams[committedParams ^ 1])
+                                && anyVoiceActive();
+        if (holdForSwitch)
+        {
+            if (stateAtStart == SwitchState::Normal)
+            {
+                switchState = SwitchState::FadeOut;
+                fadePos     = 0;
+                waitSamples = 0;
+            }
+        }
+        else if (readOk)
         {
             committedParams ^= 1;
             committedGen = g1;
@@ -849,6 +907,9 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     }
     const bool switchedAtZero = (committed && stateAtStart == SwitchState::Hold) || zeroSwitchPending;
     zeroSwitchPending = false;
+    // The values committed before this block's (when this block committed): a
+    // change between them, made while voices sound, is moved smoothly.
+    const BlockParams* prevP = committed ? &blockParams[committedParams ^ 1] : nullptr;
    #if RDH_TEST_HOOKS
     switchTrace = { stateAtStart, fadePos, g1, g2, d1, d2, tryCommit, committed, switchedAtZero };
    #endif
@@ -1028,9 +1089,12 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
 
     // Transition guard: when the per-64 voice path releases the filter, force
     // one legacy coefficient resync so voices return to the parameter cutoff.
+    const bool pathWas = filterPathWasActive;
     if (filterPathWasActive && ! voiceFilterPath)
         cachedCutoff = -1.0e9f;
     filterPathWasActive = voiceFilterPath;
+    const bool leavingVoicePath  = pathWas && ! voiceFilterPath;
+    const bool enteringVoicePath = voiceFilterPath && ! pathWas;
 
     // Filter coefficient update (guarded to avoid per-block IIR recomputation).
     // Quiet while the per-voice filter path owns the coefficients.
@@ -1038,31 +1102,75 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
                             && (std::abs (cutoff    - cachedCutoff)    > 1.0f
                              || std::abs (resonance - cachedResonance) > 0.01f);
     juce::IIRCoefficients filterCoeffs;
+    bool filterGlide = false;   // the legacy coefficients move to the new ones (voices sound)
     if (filterChanged)
     {
+        const double oldF = juce::jlimit (20.0, cachedSampleRate * 0.49, (double) cachedCutoff);
+        const double oldQ = (double) juce::jlimit (0.1f, 10.0f, cachedResonance);
+        const double newF = juce::jlimit (20.0, cachedSampleRate * 0.49, (double) cutoff);
+        const double newQ = (double) juce::jlimit (0.1f, 10.0f, resonance);
         cachedCutoff    = cutoff;
         cachedResonance = resonance;
-        filterCoeffs    = juce::IIRCoefficients::makeLowPass (
-                              cachedSampleRate,
-                              juce::jlimit (20.0, cachedSampleRate * 0.49, (double) cutoff),
-                              (double) juce::jlimit (0.1f, 10.0f, resonance));
+        filterCoeffs    = juce::IIRCoefficients::makeLowPass (cachedSampleRate, newF, newQ);
+        legacyMove.target = filterCoeffs;
+        filterGlide = ! switchedAtZero && ! leavingVoicePath && prevP != nullptr && anyVoiceActive();
+        if (filterGlide)
+        {
+            legacyMove.f.moveTo (std::log2 (oldF), std::log2 (newF));
+            legacyMove.q.moveTo (std::log2 (oldQ), std::log2 (newQ));
+        }
+        else
+        {
+            legacyMove.f.target = std::log2 (newF);
+            legacyMove.q.target = std::log2 (newQ);
+            legacyMove.f.stop();
+            legacyMove.q.stop();
+        }
     }
+    if (voiceFilterPath || switchedAtZero)   // the legacy move no longer applies
+    {
+        legacyMove.f.stop();
+        legacyMove.q.stop();
+    }
+    // A filter parameter change on the voice filter path (or the path
+    // beginning) while voices sound: each voice moves by its own correction.
+    const bool cutoffParamChanged = prevP != nullptr && ! juce::exactlyEqual (prevP->cutoff, cutoff);
+    const bool voiceFilterMove = voiceFilterPath && ! switchedAtZero
+                              && (enteringVoicePath || cutoffParamChanged
+                                  || (prevP != nullptr && (! juce::exactlyEqual (prevP->resonance, resonance)
+                                                           || ! juce::exactlyEqual (prevP->fenvAmount, fenvAmount))));
+    const bool egStarts = enteringVoicePath && fenvOn && prevP != nullptr && std::abs (prevP->fenvAmount) < 1.0e-4f;
+
+    voiceCtx.rampsAllowed = ! switchedAtZero;
+    voiceCtx.pos          = runPos;
+    voiceCtx.legacy       = voiceFilterPath ? nullptr : &legacyMove;
+    voiceCtx.legacyMoving = ! voiceFilterPath && legacyMove.active();
+    // A sustain change (amp or filter envelope) is checked once here; only
+    // then do the voices look for a correction.
+    const bool ampSustainChanged  = prevP != nullptr && ! juce::exactlyEqual (prevP->adsr.sustain, adsrParams.sustain);
+    const bool fenvSustainChanged = prevP != nullptr && ! juce::exactlyEqual (prevP->fenv.sustain, fenvParams.sustain);
 
     // Apply all params to voices — raw pointer loop, no dynamic_cast.
     for (auto* v : voiceCache)
     {
         v->setOscillators    (waveType, waveType2, osc2On, waveType3, osc3On);
-        v->setADSRParameters (adsrParams);
+        if (ampSustainChanged)
+            v->setADSRParametersSustainChanged (adsrParams);
+        else
+            v->setADSRParameters (adsrParams);
         v->setNumUnison      (unisonN);
         v->setUnisonDetune   (unisonDet);
         v->setPitchEnvAmount (pitchAmt);
         v->setPitchEnvAttack (pitchAtk);
         if (filterChanged)
-            v->setFilterCoefficients (filterCoeffs);
+            v->setLegacyCoefficients (filterCoeffs, filterGlide, leavingVoicePath);
 
         // Modulation distribution. pitchFactor is 1.0 and
         // voiceFilterPath false in the default state → bit-exact legacy path.
-        v->setFilterEnvParams (fenvParams);
+        if (fenvSustainChanged)
+            v->setFilterEnvParamsSustainChanged (fenvParams, voiceFilterPath);
+        else
+            v->setFilterEnvParams (fenvParams);
         v->setFilterEnvAmount (fenvAmount);
         if (! noteCtx.active)   // per-note evaluation sets each voice's own below
             v->setFilterTarget (cutoffEff, resoEff, voiceFilterPath);
@@ -1098,6 +1206,8 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             v->applyNoteMatrix (voiceFilterPath);
         else
             v->noteMatrixOff();
+        if (voiceFilterMove)
+            v->beginVoiceFilterMove (cutoffParamChanged || enteringVoicePath, egStarts);
     }
     modWasActive = modActive;
 
@@ -1106,18 +1216,66 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         {
             v->settleFMAlgorithmSetSwitch();
             v->resetFilterState();
+            v->endRamps();
         }
+
+    // Volume: a change while voices sound (judged before this block's MIDI)
+    // and no slot on Master Volume moves by the glide; otherwise as before.
+    const bool volumeModulated = slotActive && modMatrix.touchesVolume();
+    const bool volumeGlideStarts = ! switchedAtZero && ! volumeGlide.active && ! volumeModulated
+                                && prevP != nullptr && ! juce::exactlyEqual (prevP->volume, P.volume)
+                                && anyVoiceActive();
 
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
     arActiveVoices.store (synth.countSoundingVoices(), std::memory_order_relaxed);
+    // The legacy move advances on this block's multiples of 16 of the running
+    // position, as the voices' copies did.
+    if (legacyMove.active())
+        for (std::int64_t p = (runPos + 15) & ~(std::int64_t) 15; p < runPos + buffer.getNumSamples(); p += 16)
+        {
+            if (legacyMove.f.active) legacyMove.f.step();
+            if (legacyMove.q.active) legacyMove.q.step();
+        }
+    runPos += buffer.getNumSamples();
     publishMpeStatus();
 
     // Smoothed gain ramp instead of an instantaneous applyGain.
     if (switchedAtZero)
-        volumeSmoothed.setCurrentAndTargetValue (volumeEff);   // switched at zero: no ramp
+        volumeGlide.stop();
+    if (volumeGlide.active && volumeModulated)
+    {
+        // A Master Volume slot came alive during a glide: the linear ramp
+        // goes on from the glide's current gain.
+        volumeSmoothed.setCurrentAndTargetValue ((float) volumeGlide.s2);
+        volumeGlide.active = false;
+    }
+    if (volumeGlideStarts || volumeGlide.active)
+    {
+        volumeGlide.moveTo ((double) volumeSmoothed.getCurrentValue(), (double) volumeEff);
+        const int n = buffer.getNumSamples(), numCh = buffer.getNumChannels();
+        for (int i = 0; i < n; ++i)
+        {
+            const float g = (float) volumeGlide.step();
+            for (int ch = 0; ch < numCh; ++ch)
+                buffer.getWritePointer (ch)[i] *= g;
+            if (! volumeGlide.active)   // landed on the target: the rest as one gain
+            {
+                for (int ch = 0; ch < numCh; ++ch)
+                    juce::FloatVectorOperations::multiply (buffer.getWritePointer (ch, i + 1), (float) volumeGlide.target, n - i - 1);
+                break;
+            }
+        }
+        if (! volumeGlide.active)
+            volumeSmoothed.setCurrentAndTargetValue (volumeEff);
+    }
     else
-        volumeSmoothed.setTargetValue (volumeEff); // == volume when matrix off
-    volumeSmoothed.applyGain (buffer, buffer.getNumSamples());
+    {
+        if (switchedAtZero)
+            volumeSmoothed.setCurrentAndTargetValue (volumeEff);   // switched at zero: no ramp
+        else
+            volumeSmoothed.setTargetValue (volumeEff); // == volume when matrix off
+        volumeSmoothed.applyGain (buffer, buffer.getNumSamples());
+    }
 
     // The preset-switch fade. Not applied in the normal state.
     if (switchState != SwitchState::Normal)
@@ -1419,6 +1577,19 @@ void RdhSynthAudioProcessor::setStateInformation (const void* data, int sizeInBy
 //==============================================================================
 void RdhSynthAudioProcessor::setPresetSwitchGainOffForTesting (bool off) noexcept               { presetSwitchGainOff = off; }
 void RdhSynthAudioProcessor::setPresetSwitchGainLogForTesting (std::vector<float>* log) noexcept { presetSwitchGainLog = log; }
+
+juce::String RdhSynthAudioProcessor::traceRamps() const
+{
+    juce::String s = juce::String ("vol=") + (volumeGlide.active ? "1:" : "0:") + juce::String (volumeGlide.s2, 6)
+                   + " leg=" + (legacyMove.active() ? "1:" : "0:") + juce::String (legacyMove.f.s2, 5) + "," + juce::String (legacyMove.q.s2, 5);
+    for (size_t i = 0; i < voiceCache.size(); ++i)
+    {
+        const auto d = voiceCache[i]->describeRamps();
+        if (d.isNotEmpty())
+            s << " v" << (int) i << "[" << d << "]";
+    }
+    return s;
+}
 
 juce::String RdhSynthAudioProcessor::tracePresetSwitch() const
 {
