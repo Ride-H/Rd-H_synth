@@ -19,12 +19,14 @@
 #include <JuceHeader.h>
 #include <functional>
 #include <memory>
+#include "PresetLoad.h"
 
 //==============================================================================
 class PresetManager
 {
 public:
-    explicit PresetManager (juce::AudioProcessorValueTreeState& apvts);
+    // target: the processor, so every load here is marked (PresetLoad.h).
+    PresetManager (juce::AudioProcessorValueTreeState& apvts, PresetLoadTarget* target);
     ~PresetManager() { *alive = false; }
 
     static int          getNumBuiltinPresets() { return getBuiltinPresetNames().size(); }
@@ -39,6 +41,12 @@ public:
     // dialog and the offline renderer. Host project loads
     // (setStateInformation) keep the saved values instead.
     static void keepMpeSettings (const juce::AudioProcessorValueTreeState& apvts, juce::ValueTree& tree);
+
+    // The body of every state load: replaceState, then the v1.x migration (FM
+    // and noise forced off when the tree has no version). keepMpe: a preset
+    // file (dialog, renderer) keeps the current MPE settings; a host project
+    // (setStateInformation) takes the saved ones. The caller marks the load.
+    static void applyStateTree (juce::AudioProcessorValueTreeState& apvts, juce::ValueTree tree, bool keepMpe);
 
    #if RDH_TEST_HOOKS
     // Renderer diagnostics: when set, every parameter a built-in preset
@@ -55,6 +63,7 @@ public:
 
 private:
     juce::AudioProcessorValueTreeState& apvts;
+    PresetLoadTarget*                   loadTarget = nullptr;
     std::shared_ptr<juce::FileChooser>  fileChooser;
 
     // B-3: alive flag — set to false in destructor, checked in async lambdas.
@@ -63,14 +72,14 @@ private:
     void applyParam (const juce::StringRef& id, float rawVal);
     void applyDefault (const juce::String& id);
     void writeSlots (int index);
-    void applyMigration();         // forces FM/Noise off for v1.x presets
+    static void applyMigration (juce::AudioProcessorValueTreeState&);   // forces FM/Noise off for v1.x presets
     juce::File getDefaultDirectory() const;
     static void writeBackup (const juce::File& file);
 };
 
 //==============================================================================
-inline PresetManager::PresetManager (juce::AudioProcessorValueTreeState& a)
-    : apvts (a) {}
+inline PresetManager::PresetManager (juce::AudioProcessorValueTreeState& a, PresetLoadTarget* target)
+    : apvts (a), loadTarget (target) {}
 
 //==============================================================================
 inline const juce::StringArray& PresetManager::getBuiltinPresetNames()
@@ -165,17 +174,22 @@ inline void PresetManager::keepMpeSettings (const juce::AudioProcessorValueTreeS
     }
 }
 
-// B-2: shared migration logic, used by both loadPresetDialog and as a pattern
-// mirror to PluginProcessor::setStateInformation.
-inline void PresetManager::applyMigration()
+// Shared migration logic (every state load goes through applyStateTree).
+inline void PresetManager::applyMigration (juce::AudioProcessorValueTreeState& apvts)
 {
-    auto forceOff = [this] (const juce::StringRef& id)
-    {
+    for (const char* id : { "fm_enable", "noise_enable" })
         if (auto* p = apvts.getParameter (id))
             p->setValueNotifyingHost (0.0f);
-    };
-    forceOff ("fm_enable");
-    forceOff ("noise_enable");
+}
+
+inline void PresetManager::applyStateTree (juce::AudioProcessorValueTreeState& apvts, juce::ValueTree tree, bool keepMpe)
+{
+    const bool hasVersionTag = tree.hasProperty ("rdh_version");
+    if (keepMpe)
+        keepMpeSettings (apvts, tree);
+    apvts.replaceState (tree);
+    if (! hasVersionTag)
+        applyMigration (apvts);
 }
 
 inline void PresetManager::loadBuiltinPreset (int index)
@@ -183,6 +197,7 @@ inline void PresetManager::loadBuiltinPreset (int index)
     // "MPE Expressive" (5) is "Default Lead" plus two Mod Matrix slots. No
     // built-in touches mpe_enable / mpe_bend_range.
     const bool known = index >= 0 && index < getNumBuiltinPresets();
+    const ScopedPresetLoad load (loadTarget);   // every write below, the schema removal included
     // Force FM/Noise disabled for all built-in v1.x-style presets
     applyParam ("fm_enable",    0.0f);
     applyParam ("noise_enable", 0.0f);
@@ -325,15 +340,10 @@ inline void PresetManager::loadPresetDialog()
             std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (file));
             if (xml == nullptr || !xml->hasTagName (apvts.state.getType())) return;
 
-            auto tree = juce::ValueTree::fromXml (*xml);
-            const bool hasVersionTag = tree.hasProperty ("rdh_version"); // B-2
-            keepMpeSettings (apvts, tree);
-            apvts.replaceState (tree);
-
-            // B-2: same migration as PluginProcessor::setStateInformation —
-            // file dialog load path must also disable FM/Noise for v1.x presets.
-            if (!hasVersionTag)
-                applyMigration();
+            {
+                const ScopedPresetLoad load (loadTarget);
+                applyStateTree (apvts, juce::ValueTree::fromXml (*xml), true);   // with the v1.x migration
+            }
 
             // D-1: notify the editor so the TopBar can show the loaded name.
             if (onPresetLoaded)

@@ -258,6 +258,11 @@ public:
     int  getFMOsRatio() const noexcept { return fmEngine.getOsRatio(); }
     void setFMOutputLevel    (float l) { fmEngine.setOutputLevel (l); }
     void setFMAlgorithmSet   (rdh::synth::FMEngine::AlgoSet s) { fmEngine.setAlgorithmSet (s); }
+    void settleFMAlgorithmSetSwitch() noexcept                   { fmEngine.finishAlgoSetSwitch(); }
+    // A preset switch at zero output: clear the voice filter's state, so new
+    // coefficients far from the old ones (cutoff 20000 -> 300) do not ring
+    // into the fade-in.
+    void resetFilterState() noexcept                             { iirFilter[0].reset(); }
     void setFMAlgorithm      (int a)   { fmEngine.setAlgorithm (a); }
     void setFMFeedback       (float f) { fmEngine.setFeedback (f); }
     void setFMOperatorEg     (int idx, const rdh::synth::FMEngine::OperatorEgExtras& x)
@@ -282,6 +287,29 @@ public:
     {
         noiseGen.setEGParams (a, d, s, r);
     }
+
+   #if RDH_TEST_HOOKS
+    // Offline diagnostics (read-only): the settings this voice was given.
+    juce::String describeSettings() const
+    {
+        const auto a = oscEnv.getParameters();
+        const auto c = iirFilter[0].getCoefficients();
+        juce::String s = juce::String ("waves=") + juce::String (waveTypes[0]) + "," + juce::String (waveTypes[1]) + ","
+                       + juce::String (waveTypes[2]) + " on=" + (oscEnabled[1] ? "1" : "0") + (oscEnabled[2] ? "1" : "0")
+                       + " unison=" + juce::String (numUnison) + "," + juce::String (unisonDetuneCents, 4)
+                       + " adsr=" + juce::String (a.attack, 6) + "," + juce::String (a.decay, 6) + ","
+                       + juce::String (a.sustain, 6) + "," + juce::String (a.release, 6)
+                       + " iir=";
+        for (int k = 0; k < 5; ++k)
+            s << juce::String (c.coefficients[k], 9) << (k < 4 ? "," : "");
+        s << " cutoffTarget=" << juce::String (cutoffSmoothed.getTargetValue(), 4) << " reso=" << juce::String (resoTarget, 4)
+          << " voiceFilter=" << (voiceFilterPath ? "1" : "0") << " fenv=" << juce::String (filterEnvAmount, 6)
+          << " pitchEnv=" << juce::String (pitchEnvAmountSemitones, 6) << " " << fmEngine.describeSettings()
+          << " noise=" << noiseGen.describeSettings();
+        return s;
+    }
+    void seedNoiseForTesting (std::uint64_t seed) noexcept { noiseGen.seedForTesting (seed); }
+   #endif
 
     // Offline diagnostics (read-only): whether a note is assigned, whether any
     // envelope still rings, and the FM engine's envelope states.

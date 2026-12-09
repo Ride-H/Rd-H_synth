@@ -46,6 +46,21 @@ public:
         for (int i = 0; i < 64; ++i) nextRaw();
     }
 
+   #if RDH_TEST_HOOKS
+    // Renderer: a fixed seed (same warm-up as the constructor), so two renders
+    // with noise can be compared sample by sample.
+    void seedForTesting (uint64_t seed) noexcept
+    {
+        state[0] = seed ^ 0x9E3779B97F4A7C15ULL;
+        state[1] = (seed * 6364136223846793005ULL) ^ 0xD1B54A32D192ED03ULL;
+        for (int i = 0; i < 64; ++i) nextRaw();
+    }
+    juce::String describeSettings() const
+    {
+        return juce::String (enabled ? "1" : "0") + "," + juce::String (noiseType) + "," + juce::String (level, 6);
+    }
+   #endif
+
     void prepare (double sr)
     {
         sampleRate = sr;

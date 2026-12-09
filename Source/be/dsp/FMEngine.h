@@ -538,6 +538,23 @@ public:
         return (acc / static_cast<float> (osRatio)) * outputLevel;
     }
 
+    // A preset switch at zero output (the processor's fade) finishes an
+    // algorithm-set switch at once instead of fading the FM out over 5 ms.
+    void finishAlgoSetSwitch() noexcept { settleSwitch(); }
+
+    // Offline diagnostics: the settings this engine was given.
+    juce::String describeSettings() const
+    {
+        juce::String s = juce::String ("fm=") + (enabled ? "1" : "0") + " out=" + juce::String (outputLevel, 6)
+                       + " fb=" + juce::String (feedbackAmount, 6) + " set=" + (algoSet == AlgoSet::Dx7V21 ? "dx7" : "v20")
+                       + " algo=" + juce::String (latestAlgorithm);
+        for (const auto& c : opCold)
+            s << " op(" << juce::String (c.params.ratio, 4) << "," << juce::String (c.params.level, 6) << ","
+              << juce::String (c.params.attack, 6) << "," << juce::String (c.params.decay, 6) << ","
+              << juce::String (c.params.sustain, 6) << "," << juce::String (c.params.release, 6) << ")";
+        return s;
+    }
+
     // One line for offline diagnostics: set, envelope kind, and the state of
     // each operator's ADSR (A/I) and four-time / four-level envelope.
     juce::String describe() const

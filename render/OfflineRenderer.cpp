@@ -120,12 +120,48 @@
                          number of heap allocations (malloc / calloc / realloc /
                          new, via the default malloc zone) made inside
                          processBlock.
+    Preset switching (test builds). --preload and --midload are marked as
+    preset loads, as the plugin's preset dialog does. The loads below happen
+    at the first block from 30% of the length (as --midload, without the reload):
+    --midbuiltin <n>   : the built-in preset n, by the plugin's FACTORY path.
+    --midstate <file>  : the preset file as a host state (setStateInformation:
+                         the saved MPE settings are taken, not kept).
+    --midaimatch <wave> <cutoff> <reso> <attack> <decay> <sustain> <release>
+                       : AI MATCH's apply of these seven values.
+    --midload-split <preset> <ms>
+                       : begin a load, write the first half of the preset's
+                         parameters, then after <ms> write the rest and end it.
+    --load-during-read <preset> <ms>
+                       : begin a load inside the parameter read (after the
+                         oscillators and the pitch envelope, before the cutoff,
+                         the volume and the amp envelope) and write all the
+                         preset's parameters there; end it after <ms>.
+    --load-begin-only <preset>
+                       : begin a load and write the parameters, never end it
+                         (with --load-end-at <ms>: end it after <ms>).
+    --trace-fade       : after every block print "FADE b=<block> pos=<sample>"
+                         and the switch state (state at the block start, fade
+                         position, generation / load count read twice, commit),
+                         and "LOADTIME <kind> us=<n>" for each load made
+                         between blocks (wall time of the load call).
+    --fade-gain-off    : compute the fade but do not apply it.
+    --fade-gain-f32 <file>
+                       : write every sample's fade gain (1 outside fades) as
+                         raw float32.
+    --trace-voice-params : after the render print "VSET <i> ..." per voice: the
+                         settings each voice holds.
+    --noise-seed <n>   : seed voice i's noise generator with n + i.
+    --test-load-at <ms>: start the test load above <ms> after 30% of the length
+                         (its <ms> end times count from there).
+    --prepare-at <ms>  : call prepareToPlay again (same rate and block) at the
+                         first block from <ms> after 30% of the length.
   ==============================================================================
 */
 
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 #include "be/PresetManager.h"
+#include "ParameterMapper.h"
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -226,19 +262,33 @@ namespace
         if (xml == nullptr || ! xml->hasTagName (proc.apvts.state.getType()))
             return false;
 
-        auto tree = juce::ValueTree::fromXml (*xml);
-        const bool hasVersionTag = tree.hasProperty ("rdh_version");
-        PresetManager::keepMpeSettings (proc.apvts, tree);   // as the preset dialog
-        proc.apvts.replaceState (tree);
-
-        if (! hasVersionTag)   // v1.x presets: FM/Noise forced off, as in the plugin
-        {
-            for (const char* id : { "fm_enable", "noise_enable" })
-                if (auto* p = proc.apvts.getParameter (id))
-                    p->setValueNotifyingHost (0.0f);
-        }
+        // As the plugin's preset dialog: one marked load through the shared
+        // loader (MPE settings kept, v1.x migration).
+        const ScopedPresetLoad load (&proc);
+        PresetManager::applyStateTree (proc.apvts, juce::ValueTree::fromXml (*xml), true);
         return true;
     }
+
+    // The PARAM children of a preset file, in file order (test loads that
+    // write parameters one by one instead of replacing the state).
+    struct ParamValue { juce::String id; float value; };
+   #if RDH_TEST_HOOKS
+    std::vector<ParamValue> readPresetParams (const juce::File& file)
+    {
+        std::vector<ParamValue> v;
+        if (std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (file)); xml != nullptr)
+            for (auto* c : xml->getChildWithTagNameIterator ("PARAM"))
+                v.push_back ({ c->getStringAttribute ("id"), (float) c->getDoubleAttribute ("value") });
+        return v;
+    }
+
+    void writeParams (RdhSynthAudioProcessor& proc, const std::vector<ParamValue>& v, size_t from, size_t to)
+    {
+        for (size_t i = from; i < to && i < v.size(); ++i)
+            if (auto* p = proc.apvts.getParameter (v[i].id))
+                p->setValueNotifyingHost (p->convertTo0to1 (v[i].value));
+    }
+   #endif
 
     void dumpParams (RdhSynthAudioProcessor& proc)
     {
@@ -507,7 +557,7 @@ int main (int argc, char* argv[])
             std::cerr << "--builtin: number must be 0-" << (PresetManager::getNumBuiltinPresets() - 1) << ", got \"" << text << "\"\n";
             return 1;
         }
-        PresetManager pm (proc.apvts);
+        PresetManager pm (proc.apvts, &proc);
        #if RDH_TEST_HOOKS
         juce::StringArray writes;
         if (args.containsOption ("--trace-builtin"))
@@ -757,6 +807,65 @@ int main (int argc, char* argv[])
     const int reloadSample  = (int) (totalSamples * 0.8);
     bool midLoaded = false, reloaded = false;
 
+    // Preset-switch test loads (test builds), at the first block from midLoadSample.
+    enum class TestLoad { none, builtin, state, aimatch, split, duringRead, beginOnly };
+    TestLoad testLoad = TestLoad::none;
+    std::vector<ParamValue> testParams;
+    juce::File testFile;
+    int  testBuiltin = 0, testEndSample = -1;
+    MappedParameters testMatch {};
+    bool testBegun = false, testEnded = false, hookFired = false, prepared = false;
+    int  testStartSample = midLoadSample, prepareSample = -1;
+    std::vector<float> fadeGains;
+    const bool traceFade = args.containsOption ("--trace-fade");
+   #if RDH_TEST_HOOKS
+    if (const int i = args.indexOfOption ("--test-load-at"); i >= 0 && i + 1 < args.size())
+        testStartSample = midLoadSample + (int) std::lround (args[i + 1].text.getDoubleValue() * sr / 1000.0);
+    if (const int i = args.indexOfOption ("--prepare-at"); i >= 0 && i + 1 < args.size())
+        prepareSample = midLoadSample + (int) std::lround (args[i + 1].text.getDoubleValue() * sr / 1000.0);
+    auto msArg = [&] (int i) { return testStartSample + (int) std::lround (args[i].text.getDoubleValue() * sr / 1000.0); };
+    if (const int i = args.indexOfOption ("--midbuiltin"); i >= 0 && i + 1 < args.size())
+        { testLoad = TestLoad::builtin; testBuiltin = args[i + 1].text.getIntValue(); }
+    if (const int i = args.indexOfOption ("--midstate"); i >= 0 && i + 1 < args.size())
+        { testLoad = TestLoad::state; testFile = args[i + 1].resolveAsExistingFile(); }
+    if (const int i = args.indexOfOption ("--midaimatch"); i >= 0 && i + 7 < args.size())
+    {
+        testLoad = TestLoad::aimatch;
+        testMatch = { args[i + 1].text.getIntValue(), (float) args[i + 2].text.getDoubleValue(), (float) args[i + 3].text.getDoubleValue(),
+                      (float) args[i + 4].text.getDoubleValue(), (float) args[i + 5].text.getDoubleValue(),
+                      (float) args[i + 6].text.getDoubleValue(), (float) args[i + 7].text.getDoubleValue(), 60 };
+    }
+    if (const int i = args.indexOfOption ("--midload-split"); i >= 0 && i + 2 < args.size())
+        { testLoad = TestLoad::split; testParams = readPresetParams (args[i + 1].resolveAsExistingFile()); testEndSample = msArg (i + 2); }
+    if (const int i = args.indexOfOption ("--load-during-read"); i >= 0 && i + 2 < args.size())
+        { testLoad = TestLoad::duringRead; testParams = readPresetParams (args[i + 1].resolveAsExistingFile()); testEndSample = msArg (i + 2); }
+    if (const int i = args.indexOfOption ("--load-begin-only"); i >= 0 && i + 1 < args.size())
+    {
+        testLoad = TestLoad::beginOnly;
+        testParams = readPresetParams (args[i + 1].resolveAsExistingFile());
+        if (const int e = args.indexOfOption ("--load-end-at"); e >= 0 && e + 1 < args.size())
+            testEndSample = msArg (e + 1);
+    }
+    if (args.containsOption ("--fade-gain-off"))
+        proc.setPresetSwitchGainOffForTesting (true);
+    if (args.indexOfOption ("--fade-gain-f32") >= 0)
+        proc.setPresetSwitchGainLogForTesting (&fadeGains);
+    if (const int i = args.indexOfOption ("--noise-seed"); i >= 0 && i + 1 < args.size())
+        proc.seedNoiseForTesting ((std::uint64_t) args[i + 1].text.getLargeIntValue());
+    PresetManager testPresets (proc.apvts, &proc);
+   #else
+    if (traceFade || args.containsOption ("--fade-gain-off") || args.indexOfOption ("--fade-gain-f32") >= 0
+        || args.containsOption ("--midbuiltin") || args.containsOption ("--midstate") || args.containsOption ("--midaimatch")
+        || args.containsOption ("--midload-split") || args.containsOption ("--load-during-read")
+        || args.containsOption ("--load-begin-only") || args.containsOption ("--trace-voice-params") || args.containsOption ("--noise-seed")
+        || args.containsOption ("--test-load-at") || args.containsOption ("--prepare-at"))
+    {
+        std::cerr << "the preset-switch options need a test build (RDH_TEST_HOOKS)\n";
+        return 1;
+    }
+    juce::ignoreUnused (testLoad, testBuiltin, testEndSample, testMatch, testBegun, testEnded, hookFired, prepared, testStartSample, prepareSample);
+   #endif
+
     int  pos = 0;
     int  blockIndex = 0;
     bool noteOnSent = false, noteOffSent = false;
@@ -766,19 +875,82 @@ int main (int argc, char* argv[])
     {
         const int n = juce::jmin (block, totalSamples - pos);
 
+        // Wall time of a load call made between blocks (--trace-fade).
+        auto timed = [&] (const char* kind, auto&& load)
+        {
+            const auto l0 = std::chrono::steady_clock::now();
+            const bool ok = load();
+            if (traceFade)
+                std::cout << "LOADTIME " << kind << " us="
+                          << std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now() - l0).count() << "\n";
+            return ok;
+        };
         if (midFile.existsAsFile())
         {
             if (! midLoaded && pos >= midLoadSample)
             {
-                if (! loadPreset (proc, midFile)) { std::cerr << "Failed to parse --midload preset\n"; return 1; }
+                if (! timed ("file", [&] { return loadPreset (proc, midFile); })) { std::cerr << "Failed to parse --midload preset\n"; return 1; }
                 midLoaded = true;
             }
             if (! reloaded && pos >= reloadSample)
             {
-                loadPreset (proc, presetFile);
+                timed ("file", [&] { return loadPreset (proc, presetFile); });
                 reloaded = true;
             }
         }
+
+       #if RDH_TEST_HOOKS
+        if (prepareSample >= 0 && ! prepared && pos >= prepareSample)
+        {
+            prepared = true;
+            proc.prepareToPlay (sr, block);
+        }
+        if (testLoad != TestLoad::none && ! testBegun && pos >= testStartSample)
+        {
+            testBegun = true;
+            switch (testLoad)
+            {
+                case TestLoad::builtin: timed ("builtin", [&] { testPresets.loadBuiltinPreset (testBuiltin); return true; }); break;
+                case TestLoad::state:
+                {
+                    std::unique_ptr<juce::XmlElement> xml (juce::XmlDocument::parse (testFile));
+                    if (xml == nullptr) { std::cerr << "Failed to parse --midstate file\n"; return 1; }
+                    juce::MemoryBlock data;
+                    juce::AudioProcessor::copyXmlToBinary (*xml, data);
+                    timed ("state", [&] { proc.setStateInformation (data.getData(), (int) data.getSize()); return true; });
+                    break;
+                }
+                case TestLoad::aimatch: timed ("aimatch", [&] { ParameterMapper::applyToState (proc.apvts, testMatch, &proc); return true; }); break;
+                case TestLoad::split:
+                    proc.beginPresetLoad();
+                    writeParams (proc, testParams, 0, testParams.size() / 2);
+                    break;
+                case TestLoad::duringRead:
+                    proc.presetSwitchMidReadHook = [&]
+                    {
+                        if (hookFired) return;
+                        hookFired = true;
+                        proc.beginPresetLoad();
+                        writeParams (proc, testParams, 0, testParams.size());
+                    };
+                    break;
+                case TestLoad::beginOnly:
+                    proc.beginPresetLoad();
+                    writeParams (proc, testParams, 0, testParams.size());
+                    break;
+                case TestLoad::none: break;
+            }
+        }
+        if (testBegun && ! testEnded && testEndSample >= 0 && pos >= testEndSample
+            && (testLoad != TestLoad::duringRead || hookFired))   // end only after the begin inside the read happened
+        {
+            testEnded = true;
+            if (testLoad == TestLoad::split)
+                writeParams (proc, testParams, testParams.size() / 2, testParams.size());
+            if (testLoad == TestLoad::split || testLoad == TestLoad::duringRead || testLoad == TestLoad::beginOnly)
+                proc.endPresetLoad();
+        }
+       #endif
 
         while (nextParamEvent < paramEvents.size() && paramEvents[nextParamEvent].sample < pos + n)
             if (! applyEvent (proc, paramEvents[nextParamEvent++], sr, block))
@@ -832,6 +1004,10 @@ int main (int argc, char* argv[])
         }
 
        #if RDH_TEST_HOOKS
+        if (hookFired && proc.presetSwitchMidReadHook)
+            proc.presetSwitchMidReadHook = nullptr;   // fired once, inside the block just rendered
+        if (traceFade)
+            std::cout << "FADE b=" << blockIndex << " pos=" << pos << " " << proc.tracePresetSwitch() << "\n";
         if (trace)
             std::cout << "TRACE b=" << blockIndex << " pos=" << pos << " " << proc.traceAutoReduce() << "\n";
         if (traceMpe)
@@ -848,6 +1024,19 @@ int main (int argc, char* argv[])
 
     // Taken before releaseResources(), which returns auto reduce to stage 0.
     const auto voiceLines = proc.describeVoices();
+   #if RDH_TEST_HOOKS
+    if (args.containsOption ("--trace-voice-params"))
+        for (const auto& line : proc.describeVoiceSettings())
+            std::cout << line << "\n";
+    if (const int i = args.indexOfOption ("--fade-gain-f32"); i >= 0 && i + 1 < args.size())
+    {
+        juce::FileOutputStream s (args[i + 1].resolveAsFile());
+        if (! s.openedOk()) { std::cerr << "Cannot write --fade-gain-f32\n"; return 1; }
+        s.setPosition (0);
+        s.truncate();
+        s.write (fadeGains.data(), fadeGains.size() * sizeof (float));
+    }
+   #endif
 
     proc.releaseResources();
 

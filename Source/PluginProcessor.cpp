@@ -14,6 +14,7 @@
 
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "be/PresetManager.h"
 
 //==============================================================================
 RdhSynthAudioProcessor::RdhSynthAudioProcessor()
@@ -549,6 +550,67 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     arWindowsSeen  = 0;
     cpuUsagePercent.store (0.0f);
     resetAutoReduce();
+
+    // Preset switching: 10 ms fades, 200 ms wait limit. A fade-out or hold in
+    // progress commits the loaded values now and fades back in (no jump to 1);
+    // the next block does the zero-point work (FM set, filter state, volume).
+    // A fade-in in progress keeps its place on the new rate's fade length.
+    const int newFadeLength = juce::jmax (1, (int) std::lround (0.010 * sampleRate));
+    if (switchState == SwitchState::FadeIn)
+        fadePos = (int) ((juce::int64) fadePos * newFadeLength / fadeLength);
+    fadeLength  = newFadeLength;
+    waitLimit   = juce::jmax (1, (int) std::lround (0.200 * sampleRate));
+    waitSamples = 0;
+    if (switchState == SwitchState::FadeOut || switchState == SwitchState::Hold)
+    {
+        readBlockParams (blockParams[committedParams ^ 1]);
+        committedParams ^= 1;
+        committedGen      = loadGen.load();
+        switchState       = SwitchState::FadeIn;
+        fadePos           = 0;
+        zeroSwitchPending = true;
+    }
+}
+
+bool RdhSynthAudioProcessor::anyVoiceActive() const noexcept
+{
+    for (auto* v : voiceCache)   // a voice fading out (auto reduce) still has its note
+        if (v->isVoiceActive())
+            return true;
+    return false;
+}
+
+void RdhSynthAudioProcessor::applyPresetSwitchGain (juce::AudioBuffer<float>& buffer, SwitchState state) noexcept
+{
+    constexpr float pi = juce::MathConstants<float>::pi;
+    const int n = buffer.getNumSamples(), numCh = buffer.getNumChannels();
+    for (int i = 0; i < n; ++i)
+    {
+        float g = 0.0f;   // hold
+        if (state == SwitchState::FadeOut)
+            g = fadePos < fadeLength ? 0.5f * (1.0f + std::cos (pi * (float) fadePos / (float) fadeLength)) : 0.0f;
+        else if (state == SwitchState::FadeIn)
+            g = fadePos < fadeLength ? 0.5f * (1.0f - std::cos (pi * (float) fadePos / (float) fadeLength)) : 1.0f;
+        if (state != SwitchState::Hold)
+            ++fadePos;
+       #if RDH_TEST_HOOKS
+        if (presetSwitchGainLog != nullptr)
+            presetSwitchGainLog->push_back (g);
+        if (presetSwitchGainOff)
+            continue;
+       #endif
+        for (int c = 0; c < numCh; ++c)
+            buffer.getWritePointer (c)[i] *= g;
+    }
+    if (state == SwitchState::FadeOut && fadePos >= fadeLength)
+    {
+        switchState = SwitchState::Hold;
+        waitSamples = 0;
+    }
+    else if (state == SwitchState::FadeIn && fadePos >= fadeLength)
+    {
+        switchState = SwitchState::Normal;
+    }
 }
 
 void RdhSynthAudioProcessor::releaseResources()
@@ -593,15 +655,208 @@ void RdhSynthAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer,
                             buffer.getNumSamples(), enabled);
 }
 
+void RdhSynthAudioProcessor::readBlockParams (BlockParams& b) const noexcept
+{
+    b.waveType  = (int) *pp.waveType;
+    b.waveType2 = (int) *pp.waveType2;
+    b.osc2On    = *pp.osc2Enable > 0.5f;
+    b.waveType3 = (int) *pp.waveType3;
+    b.osc3On    = *pp.osc3Enable > 0.5f;
+    b.unisonN   = (int) *pp.unisonVoices;
+    b.unisonDet = *pp.unisonDetune;
+    b.pitchAmt  = *pp.pitchEnvAmount;
+    b.pitchAtk  = *pp.pitchEnvAttack;
+
+   #if RDH_TEST_HOOKS
+    if (presetSwitchMidReadHook)   // renderer: a load begins in the middle of the read
+        presetSwitchMidReadHook();
+   #endif
+
+    b.cutoff    = *pp.filterCutoff;
+    b.resonance = *pp.filterResonance;
+    b.volume    = *pp.volume;
+
+    b.adsr.attack  = *pp.attack;
+    b.adsr.decay   = *pp.decay;
+    b.adsr.sustain = *pp.sustain;
+    b.adsr.release = *pp.release;
+
+    b.fmEnable   = *pp.fmEnable > 0.5f;
+    b.fmOutLevel = *pp.fmOutputLevel;
+    b.fmAlgo     = (int) *pp.fmAlgorithm;
+    b.fmFeedback = *pp.fmFeedback;
+    b.fmSet      = (rdh::synth::FMEngine::AlgoSet) fmAlgoSet.load (std::memory_order_relaxed);
+
+    constexpr int numOps = rdh::synth::FMEngine::MAX_OPERATORS;
+    if (b.fmSet == rdh::synth::FMEngine::AlgoSet::Dx7V21)
+        for (int o = 0; o < numOps; ++o)
+        {
+            b.egx[o].level1 = *pp.fmOpEg[o][0];
+            b.egx[o].time2  = *pp.fmOpEg[o][1];
+            b.egx[o].level2 = *pp.fmOpEg[o][2];
+            b.egx[o].level4 = *pp.fmOpEg[o][3];
+            b.opFb[o]       = *pp.fmOpFb[o];
+        }
+    for (int o = 0; o < numOps; ++o)
+    {
+        auto& d = b.opp[o];
+        d.ratio    = *pp.fmOp[o][0];
+        d.detune   = *pp.fmOp[o][1];
+        d.level    = *pp.fmOp[o][2];
+        d.attack   = *pp.fmOp[o][3];
+        d.decay    = *pp.fmOp[o][4];
+        d.sustain  = *pp.fmOp[o][5];
+        d.release  = *pp.fmOp[o][6];
+        d.velSens  = *pp.fmOp[o][7];
+        d.keyScale = *pp.fmOp[o][8];
+    }
+
+    b.noiseEnable  = *pp.noiseEnable > 0.5f;
+    b.noiseType    = (int) *pp.noiseType;
+    b.noiseLevel   = *pp.noiseLevel;
+    b.noiseFltSend = *pp.noiseFilterSend;
+    b.noiseDirOut  = *pp.noiseDirectOut;
+    b.noiseEGAtk   = *pp.noiseEgAttack;
+    b.noiseEGDec   = *pp.noiseEgDecay;
+    b.noiseEGSus   = *pp.noiseEgSustain;
+    b.noiseEGRel   = *pp.noiseEgRelease;
+
+    b.fenv.attack  = *pp.filterEnvAttack;
+    b.fenv.decay   = *pp.filterEnvDecay;
+    b.fenv.sustain = *pp.filterEnvSustain;
+    b.fenv.release = *pp.filterEnvRelease;
+    b.fenvAmount   = *pp.filterEnvAmount;
+
+    b.slotActive = false;
+    for (int s = 0; s < rdh::synth::ModMatrix::NUM_SLOTS && ! b.slotActive; ++s)
+        b.slotActive = *pp.modSlot[s][4] > 0.5f;
+    if (b.slotActive)
+    {
+        for (int i = 0; i < 2; ++i)
+            for (int f = 0; f < 5; ++f)
+                b.lfo[i][f] = *pp.lfoP[i][f];
+        for (int s = 0; s < rdh::synth::ModMatrix::NUM_SLOTS; ++s)
+            for (int f = 0; f < 5; ++f)
+                b.slot[s][f] = *pp.modSlot[s][f];
+    }
+    for (int i = 0; i < 2; ++i)
+        b.lfoRetrig[i] = *pp.lfoP[i][5] > 0.5f;
+
+    b.mpeOn    = *pp.mpeEnable > 0.5f;
+    b.mpeRange = juce::roundToInt (pp.mpeBendRange->load());
+}
+
 void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
                                            juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
     buffer.clear();
 
+    // --- Preset switching: read -> check -> commit. A preset load
+    //     while voices sound fades the output out on the old values, switches
+    //     at zero and fades back in; while silent it switches as soon as the
+    //     load has ended. Everything below uses the committed values only.
+    const int numSamples = buffer.getNumSamples();
+    const std::uint32_t g1 = loadGen.load();
+    const int           d1 = loadDepth.load();
+    bool ignoreDepth = timedOutSet && g1 == timedOutGen;   // this load waited too long
+    const bool pending = ! ignoreDepth && (d1 > 0 || g1 != committedGen);
+    const SwitchState stateAtStart = switchState;
+    bool tryCommit = false, toFadeIn = false;
+    auto timeOut = [&]
+    {
+        timedOutGen = g1;
+        timedOutSet = true;
+        ignoreDepth = true;
+    };
+
+    switch (switchState)
+    {
+        case SwitchState::Normal:
+            if (! pending)
+                tryCommit = true;
+            else if (! anyVoiceActive())
+            {
+                if (d1 == 0)
+                    tryCommit = true;
+                else if (waitSamples >= waitLimit)   // waited the limit already
+                {
+                    timeOut();
+                    tryCommit = true;
+                }
+                else
+                {
+                    waitSamples += numSamples;
+                }
+            }
+            else
+            {
+                switchState = SwitchState::FadeOut;
+                fadePos     = 0;
+                waitSamples = 0;
+            }
+            break;
+
+        case SwitchState::FadeOut:
+            break;
+
+        case SwitchState::Hold:
+            if (d1 == 0 || ignoreDepth)
+                tryCommit = toFadeIn = true;
+            else if (waitSamples >= waitLimit)   // held the limit already
+            {
+                timeOut();
+                tryCommit = toFadeIn = true;
+            }
+            else
+            {
+                waitSamples += numSamples;
+            }
+            break;
+
+        case SwitchState::FadeIn:
+            tryCommit = ! pending;   // a newer load waits for the fade-in to end
+            break;
+    }
+
+    bool committed = false;
+    std::uint32_t g2 = g1;
+    int d2 = d1;
+    if (tryCommit)
+    {
+        readBlockParams (blockParams[committedParams ^ 1]);
+        std::atomic_thread_fence (std::memory_order_acquire);
+        g2 = loadGen.load();
+        d2 = loadDepth.load();
+        if (g2 == g1 && (ignoreDepth || d2 == 0))
+        {
+            committedParams ^= 1;
+            committedGen = g1;
+            committed    = true;
+            waitSamples  = 0;
+            if (toFadeIn)
+            {
+                switchState = SwitchState::FadeIn;
+                fadePos     = 0;
+            }
+        }
+        else if (switchState == SwitchState::Normal && anyVoiceActive())
+        {
+            switchState = SwitchState::FadeOut;   // a load began during the read
+            fadePos     = 0;
+            waitSamples = 0;
+        }
+    }
+    const bool switchedAtZero = (committed && stateAtStart == SwitchState::Hold) || zeroSwitchPending;
+    zeroSwitchPending = false;
+   #if RDH_TEST_HOOKS
+    switchTrace = { stateAtStart, fadePos, g1, g2, d1, d2, tryCommit, committed, switchedAtZero };
+   #endif
+    const BlockParams& P = blockParams[committedParams];
+
     // MPE on/off and the per-note bend range take effect at the block start
     // (switching releases every note).
-    synth.setMpe (*pp.mpeEnable > 0.5f, juce::roundToInt (pp.mpeBendRange->load()));
+    synth.setMpe (P.mpeOn, P.mpeRange);
 
     keyboardState.processNextMidiBuffer (midiMessages, 0, buffer.getNumSamples(), true);
 
@@ -615,14 +870,14 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             lastNoteVelocity = msg.getFloatVelocity();
 
             // Retrig: reset phase only when this noteOn breaks silence.
-            if (*pp.lfoP[0][5] > 0.5f || *pp.lfoP[1][5] > 0.5f)
+            if (P.lfoRetrig[0] || P.lfoRetrig[1])
             {
                 bool anyActive = false;
                 for (auto* v : voiceCache)
                     if (v->isVoiceActive()) { anyActive = true; break; }
                 if (! anyActive)
                     for (int i = 0; i < 2; ++i)
-                        if (*pp.lfoP[i][5] > 0.5f)
+                        if (P.lfoRetrig[i])
                             lfo[i].resetPhase();
             }
         }
@@ -634,81 +889,50 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             aftertouchVal = (float) msg.getChannelPressureValue() / 127.0f;
     }
 
-    // --- Read parameters (cached atomic pointers — no string lookups) ---
-    const int   waveType  = (int)  *pp.waveType;
-    const int   waveType2 = (int)  *pp.waveType2;
-    const bool  osc2On    = *pp.osc2Enable > 0.5f;
-    const int   waveType3 = (int)  *pp.waveType3;
-    const bool  osc3On    = *pp.osc3Enable > 0.5f;
-    const int   unisonN   = (int)  *pp.unisonVoices;
-    const float unisonDet = *pp.unisonDetune;
-    const float pitchAmt  = *pp.pitchEnvAmount;
-    const float pitchAtk  = *pp.pitchEnvAttack;
-    const float cutoff    = *pp.filterCutoff;
-    const float resonance = *pp.filterResonance;
-    const float volume    = *pp.volume;
-
-    juce::ADSR::Parameters adsrParams;
-    adsrParams.attack  = *pp.attack;
-    adsrParams.decay   = *pp.decay;
-    adsrParams.sustain = *pp.sustain;
-    adsrParams.release = *pp.release;
+    // --- This block's committed parameter values ---
+    const int   waveType  = P.waveType;
+    const int   waveType2 = P.waveType2;
+    const bool  osc2On    = P.osc2On;
+    const int   waveType3 = P.waveType3;
+    const bool  osc3On    = P.osc3On;
+    const int   unisonN   = P.unisonN;
+    const float unisonDet = P.unisonDet;
+    const float pitchAmt  = P.pitchAmt;
+    const float pitchAtk  = P.pitchAtk;
+    const float cutoff    = P.cutoff;
+    const float resonance = P.resonance;
+    const float volume    = P.volume;
+    const juce::ADSR::Parameters adsrParams = P.adsr;
 
     // FM parameters
-    const bool  fmEnable   = *pp.fmEnable > 0.5f;
-    const float fmOutLevel = *pp.fmOutputLevel;
-    const int   fmAlgo     = (int) *pp.fmAlgorithm;
-    const float fmFeedback = *pp.fmFeedback;
+    const bool  fmEnable   = P.fmEnable;
+    const float fmOutLevel = P.fmOutLevel;
+    const int   fmAlgo     = P.fmAlgo;
+    const float fmFeedback = P.fmFeedback;
 
     constexpr int numOps = rdh::synth::FMEngine::MAX_OPERATORS;
-    const auto fmSet = (rdh::synth::FMEngine::AlgoSet) fmAlgoSet.load (std::memory_order_relaxed);
+    const auto fmSet = P.fmSet;
 
-    rdh::synth::OperatorParams opp[numOps];
-
-    // DX7 set only: the four extra envelope values per operator.
-    rdh::synth::FMEngine::OperatorEgExtras egx[numOps];
-    float opFb[numOps] = {};
-    if (fmSet == rdh::synth::FMEngine::AlgoSet::Dx7V21)
-        for (int o = 0; o < numOps; ++o)
-        {
-            egx[o].level1 = *pp.fmOpEg[o][0];
-            egx[o].time2  = *pp.fmOpEg[o][1];
-            egx[o].level2 = *pp.fmOpEg[o][2];
-            egx[o].level4 = *pp.fmOpEg[o][3];
-            opFb[o]       = *pp.fmOpFb[o];
-        }
+    rdh::synth::OperatorParams opp[numOps];   // levels are modulated below
     for (int o = 0; o < numOps; ++o)
-    {
-        auto& d = opp[o];
-        d.ratio    = *pp.fmOp[o][0];
-        d.detune   = *pp.fmOp[o][1];
-        d.level    = *pp.fmOp[o][2];
-        d.attack   = *pp.fmOp[o][3];
-        d.decay    = *pp.fmOp[o][4];
-        d.sustain  = *pp.fmOp[o][5];
-        d.release  = *pp.fmOp[o][6];
-        d.velSens  = *pp.fmOp[o][7];
-        d.keyScale = *pp.fmOp[o][8];
-    }
+        opp[o] = P.opp[o];
+    const auto& egx  = P.egx;    // DX7 set only
+    const auto& opFb = P.opFb;   // DX7 set only
 
     // Noise parameters
-    const bool  noiseEnable  = *pp.noiseEnable > 0.5f;
-    const int   noiseType    = (int) *pp.noiseType;
-    const float noiseLevel   = *pp.noiseLevel;
-    const float noiseFltSend = *pp.noiseFilterSend;
-    const float noiseDirOut  = *pp.noiseDirectOut;
-    const float noiseEGAtk   = *pp.noiseEgAttack;
-    const float noiseEGDec   = *pp.noiseEgDecay;
-    const float noiseEGSus   = *pp.noiseEgSustain;
-    const float noiseEGRel   = *pp.noiseEgRelease;
+    const bool  noiseEnable  = P.noiseEnable;
+    const int   noiseType    = P.noiseType;
+    const float noiseLevel   = P.noiseLevel;
+    const float noiseFltSend = P.noiseFltSend;
+    const float noiseDirOut  = P.noiseDirOut;
+    const float noiseEGAtk   = P.noiseEGAtk;
+    const float noiseEGDec   = P.noiseEGDec;
+    const float noiseEGSus   = P.noiseEGSus;
+    const float noiseEGRel   = P.noiseEGRel;
 
     // Filter Env parameters
-    juce::ADSR::Parameters fenvParams;
-    fenvParams.attack  = *pp.filterEnvAttack;
-    fenvParams.decay   = *pp.filterEnvDecay;
-    fenvParams.sustain = *pp.filterEnvSustain;
-    fenvParams.release = *pp.filterEnvRelease;
-    const float fenvAmount = *pp.filterEnvAmount;
+    const juce::ADSR::Parameters fenvParams = P.fenv;
+    const float fenvAmount = P.fenvAmount;
 
     // Effective-zero detent: with NormalisableRange(-1..1,
     // interval 0.001) the *raw* default is ≈ 4.7e-8, not 0 (float error in
@@ -718,9 +942,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
 
     // --- Block-rate modulation. Defaults (no slot enabled, amount 0)
     //     skip everything below → legacy-identical path (zero cost when unused).
-    bool slotActive = false;
-    for (int s = 0; s < rdh::synth::ModMatrix::NUM_SLOTS && ! slotActive; ++s)
-        slotActive = *pp.modSlot[s][4] > 0.5f;
+    const bool slotActive = P.slotActive;
     const bool modActive = slotActive || fenvOn;
 
     float cutoffEff = cutoff, resoEff = resonance, volumeEff = volume;
@@ -740,13 +962,13 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         rdh::synth::ModSources src;
         for (int i = 0; i < 2; ++i)
         {
-            const float rate = *pp.lfoP[i][0];
-            lfo[i].setDepth              (*pp.lfoP[i][1]);
-            lfo[i].setWave               ((int) *pp.lfoP[i][2]);
-            lfo[i].setPhaseOffsetDegrees (*pp.lfoP[i][3]);
+            const float rate = P.lfo[i][0];
+            lfo[i].setDepth              (P.lfo[i][1]);
+            lfo[i].setWave               ((int) P.lfo[i][2]);
+            lfo[i].setPhaseOffsetDegrees (P.lfo[i][3]);
 
             double hz = rate;
-            if (*pp.lfoP[i][4] > 0.5f) // sync: normalized rate → division table
+            if (P.lfo[i][4] > 0.5f) // sync: normalized rate → division table
             {
                 static constexpr double bars[8] = { 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125 };
                 const int idx = juce::jlimit (0, 7,
@@ -763,11 +985,11 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         for (int s = 0; s < rdh::synth::ModMatrix::NUM_SLOTS; ++s)
         {
             auto& sl  = modMatrix.slots[s];
-            sl.source = (int) *pp.modSlot[s][0];
-            sl.dest   = (int) *pp.modSlot[s][1];
-            sl.amount = *pp.modSlot[s][2];
-            sl.curve  = (int) *pp.modSlot[s][3];
-            sl.enable = *pp.modSlot[s][4] > 0.5f;
+            sl.source = (int) P.slot[s][0];
+            sl.dest   = (int) P.slot[s][1];
+            sl.amount = P.slot[s][2];
+            sl.curve  = (int) P.slot[s][3];
+            sl.enable = P.slot[s][4] > 0.5f;
         }
 
         if (modMatrix.usesNoteSources())
@@ -879,13 +1101,31 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     }
     modWasActive = modActive;
 
+    if (switchedAtZero)   // the output is 0: finish an algorithm-set switch, clear the filter state
+        for (auto* v : voiceCache)
+        {
+            v->settleFMAlgorithmSetSwitch();
+            v->resetFilterState();
+        }
+
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
     arActiveVoices.store (synth.countSoundingVoices(), std::memory_order_relaxed);
     publishMpeStatus();
 
     // Smoothed gain ramp instead of an instantaneous applyGain.
-    volumeSmoothed.setTargetValue (volumeEff); // == volume when matrix off
+    if (switchedAtZero)
+        volumeSmoothed.setCurrentAndTargetValue (volumeEff);   // switched at zero: no ramp
+    else
+        volumeSmoothed.setTargetValue (volumeEff); // == volume when matrix off
     volumeSmoothed.applyGain (buffer, buffer.getNumSamples());
+
+    // The preset-switch fade. Not applied in the normal state.
+    if (switchState != SwitchState::Normal)
+        applyPresetSwitchGain (buffer, switchState);
+   #if RDH_TEST_HOOKS
+    else if (presetSwitchGainLog != nullptr)
+        presetSwitchGainLog->insert (presetSwitchGainLog->end(), (size_t) buffer.getNumSamples(), 1.0f);
+   #endif
 
     // Push to spectrum FIFO (lock-free, batched)
     pushSamplesToSpectrumFifo (buffer.getReadPointer (0), buffer.getNumSamples());
@@ -1169,23 +1409,42 @@ void RdhSynthAudioProcessor::setStateInformation (const void* data, int sizeInBy
     if (xmlState == nullptr) return;
     if (!xmlState->hasTagName (apvts.state.getType())) return;
 
-    auto tree = juce::ValueTree::fromXml (*xmlState);
-
-    const bool hasVersionTag = tree.hasProperty (PRESET_VERSION_KEY);
-    apvts.replaceState (tree);
-
-    if (!hasVersionTag)
-    {
-        // Disable FM and Noise for v1.x presets
-        auto forceDisable = [this] (const juce::String& id)
-        {
-            if (auto* p = apvts.getParameter (id))
-                p->setValueNotifyingHost (0.0f);
-        };
-        forceDisable ("fm_enable");
-        forceDisable ("noise_enable");
-    }
+    // A host project takes the saved MPE settings (no keepMpeSettings). The
+    // v1.x migration (FM and noise off without a version) is in the loader.
+    const ScopedPresetLoad load (this);
+    PresetManager::applyStateTree (apvts, juce::ValueTree::fromXml (*xmlState), false);
 }
+
+#if RDH_TEST_HOOKS
+//==============================================================================
+void RdhSynthAudioProcessor::setPresetSwitchGainOffForTesting (bool off) noexcept               { presetSwitchGainOff = off; }
+void RdhSynthAudioProcessor::setPresetSwitchGainLogForTesting (std::vector<float>* log) noexcept { presetSwitchGainLog = log; }
+
+juce::String RdhSynthAudioProcessor::tracePresetSwitch() const
+{
+    static const char* const names[] = { "normal", "fadeout", "hold", "fadein" };
+    const auto& s = switchTrace;
+    return juce::String ("state=") + names[(int) s.state] + " pos=" + juce::String (s.fadePos)
+         + " g1=" + juce::String ((juce::int64) s.g1) + " d1=" + juce::String (s.d1)
+         + " g2=" + juce::String ((juce::int64) s.g2) + " d2=" + juce::String (s.d2)
+         + " tried=" + (s.tried ? "1" : "0") + " commit=" + (s.committed ? "1" : "0")
+         + " atzero=" + (s.atZero ? "1" : "0") + " next=" + names[(int) switchState];
+}
+
+juce::StringArray RdhSynthAudioProcessor::describeVoiceSettings() const
+{
+    juce::StringArray lines;
+    for (size_t i = 0; i < voiceCache.size(); ++i)
+        lines.add ("VSET " + juce::String ((int) i) + " " + voiceCache[i]->describeSettings());
+    return lines;
+}
+
+void RdhSynthAudioProcessor::seedNoiseForTesting (std::uint64_t seed) noexcept
+{
+    for (size_t i = 0; i < voiceCache.size(); ++i)
+        voiceCache[i]->seedNoiseForTesting (seed + i);
+}
+#endif
 
 //==============================================================================
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
