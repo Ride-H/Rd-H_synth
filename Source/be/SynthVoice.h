@@ -21,8 +21,10 @@
 #include "MpeState.h"
 #include "dsp/ModMatrix.h"
 #include "dsp/TwoPoleGlide.h"
+#include "dsp/Envelope.h"
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <vector>
 
 //==============================================================================
@@ -86,7 +88,7 @@ public:
         // Synthesiser::addVoice() propagates the synth's
         // sample rate to each voice at construction — before prepareToPlay —
         // so this is called with 0. Never push an invalid rate into the child
-        // DSP (juce::ADSR::setSampleRate asserts > 0); the real rate arrives
+        // DSP (Envelope::setSampleRate asserts > 0, as juce::ADSR's); the real rate arrives
         // when prepareToPlay later calls this again.
         if (newRate <= 0.0)
             return;
@@ -163,11 +165,15 @@ public:
     {
         if (allowTailOff)
         {
+           #if RDH_TEST_HOOKS
+            if (relTraceSink != nullptr)
+                traceReleaseNoteOff();
+           #endif
             // A note-off before the first sample of the block in which a
             // sustain correction began: the envelope releases from the value it
             // still holds (the old sustain), so the correction is found again
             // from both envelopes after their note-off.
-            juce::ADSR old;
+            rdh::synth::Envelope old;
             if (ampCorrFresh)
             {
                 ampCorr.offset (-ampLastDelta);
@@ -177,12 +183,12 @@ public:
             oscEnv.noteOff();
             if (ampCorrFresh)
             {
-                juce::ADSR now = oscEnv;
+                rdh::synth::Envelope now = oscEnv;
                 ampLastDelta = (double) old.getNextSample() - (double) now.getNextSample();
                 ampCorr.offset (ampLastDelta);
             }
             pitchEnvelope.noteOff();
-            juce::ADSR fold;
+            rdh::synth::Envelope fold;
             if (fenvCorrFresh)
             {
                 fenvCorr.offset (-fenvLastDelta);
@@ -192,7 +198,7 @@ public:
             filterEnv.noteOff();
             if (fenvCorrFresh)
             {
-                juce::ADSR now = filterEnv;
+                rdh::synth::Envelope now = filterEnv;
                 fenvLastDelta = (double) fold.getNextSample() - (double) now.getNextSample();
                 fenvCorr.offset (fenvLastDelta);
             }
@@ -230,6 +236,9 @@ public:
         // Voice stays alive while ANY envelope (OSC / FM ops / Noise) is active,
         // so long FM/Noise releases are not cut off (every envelope keeps the voice alive).
         ampCorrFresh = fenvCorrFresh = false;   // from here a note-off follows the first drawn sample
+       #if RDH_TEST_HOOKS
+        relTracePos = blockCtx->pos + startSample + numSamples;   // where a note-off after this call falls
+       #endif
         if (! anyEnvelopeActive()) { finishNote (startSample); return; }
 
         // The legacy path's move: a sounding voice joins it (a note that
@@ -321,16 +330,18 @@ public:
     }
 
     // A sustain change while the note sounds: the envelope takes the new
-    // value at once (a jump in the sustain stage, or the release ending when
-    // the sustain becomes 0), so the difference of the two envelopes' next
-    // values is added to the envelope and moved back to 0 (TwoPoleGlide).
+    // value at once (a jump in the sustain stage), so the difference of the
+    // two envelopes' next values is added to the envelope and moved back to 0
+    // (TwoPoleGlide). The release does not use the sustain (Envelope), so a
+    // change during the release is passed on as it is.
     void setADSRParameters (const juce::ADSR::Parameters& p) { oscEnv.setParameters (p); }
 
     // The processor calls this instead when the block's sustain differs from
     // the last block's.
     void setADSRParametersSustainChanged (const juce::ADSR::Parameters& p)
     {
-        if (juce::exactlyEqual (p.sustain, oscEnv.getParameters().sustain) || ! blockCtx->rampsAllowed || ! isVoiceActive())
+        if (juce::exactlyEqual (p.sustain, oscEnv.getParameters().sustain) || ! blockCtx->rampsAllowed || ! isVoiceActive()
+            || oscEnv.isReleasing())   // the release does not use the sustain: nothing to bridge
             oscEnv.setParameters (p);
         else
             changeAmpSustain (p);
@@ -339,9 +350,9 @@ public:
     RDH_NOINLINE void changeAmpSustain (const juce::ADSR::Parameters& p) noexcept
     {
         ampOldCopy = oscEnv;
-        juce::ADSR before = oscEnv;
+        rdh::synth::Envelope before = oscEnv;
         oscEnv.setParameters (p);
-        juce::ADSR after = oscEnv;
+        rdh::synth::Envelope after = oscEnv;
         ampLastDelta = (double) before.getNextSample() - (double) after.getNextSample();
         ampCorr.offset (ampLastDelta);
         ampCorrFresh = true;
@@ -395,7 +406,8 @@ public:
     // still the last block's: the filter target is set after the envelope).
     void setFilterEnvParamsSustainChanged (const juce::ADSR::Parameters& p, bool pathOn)
     {
-        if (juce::exactlyEqual (p.sustain, filterEnv.getParameters().sustain) || ! blockCtx->rampsAllowed || ! pathOn || ! isVoiceActive())
+        if (juce::exactlyEqual (p.sustain, filterEnv.getParameters().sustain) || ! blockCtx->rampsAllowed || ! pathOn || ! isVoiceActive()
+            || filterEnv.isReleasing())
             filterEnv.setParameters (p);
         else
             changeFilterEnvSustain (p);
@@ -404,9 +416,9 @@ public:
     RDH_NOINLINE void changeFilterEnvSustain (const juce::ADSR::Parameters& p) noexcept
     {
         fenvOldCopy = filterEnv;
-        juce::ADSR before = filterEnv;
+        rdh::synth::Envelope before = filterEnv;
         filterEnv.setParameters (p);
-        juce::ADSR after = filterEnv;
+        rdh::synth::Envelope after = filterEnv;
         fenvLastDelta = (double) before.getNextSample() - (double) after.getNextSample();
         fenvCorr.offset (fenvLastDelta);
         fenvCorrFresh = true;
@@ -450,7 +462,7 @@ public:
         if (jumpBase)
             cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
         voiceBase = cutoffSmoothed.getCurrentValue();
-        juce::ADSR e = filterEnv;
+        rdh::synth::Envelope e = filterEnv;
         const float fenv = e.getNextSample() + (float) fenvCorr.s2;
         const double sr = getSampleRate();
         const double eff = juce::jlimit (20.0, sr * 0.49, (double) (voiceBase * std::exp2f (fenv * filterEnvAmount * 7.0f)));
@@ -563,6 +575,85 @@ public:
              + " corr=" + juce::String (corrF.s2, 5) + "," + juce::String (corrQ.s2, 5)
              + " leg=" + juce::String (legF.s2, 5) + "," + juce::String (legQ.s2, 5)
              + " fine=" + juce::String ((juce::int64) fineUntil) + " until=" + juce::String ((juce::int64) moveUntil);
+    }
+
+    // Release traces (--trace-release). The processor sets the sink before the
+    // voices render each block; the lines are read by offline release checks.
+    // Floats are printed with 9 significant digits (exact for float).
+    void setReleaseTraceSink (juce::String* sink, int voiceIndex) noexcept { relTraceSink = sink; relTraceVoice = voiceIndex; }
+    static juce::String relG9 (float v)
+    {
+        char b[40];
+        std::snprintf (b, sizeof (b), "%.9g", (double) v);
+        return b;
+    }
+    template <typename Fn>
+    void forEachTracedEnvelope (Fn&& fn) const
+    {
+        static const char* const ops[] = { "op1", "op2", "op3", "op4", "op5", "op6" };
+        fn (0, "amp", oscEnv);
+        fn (1, "fenv", filterEnv);
+        fn (2, "noise", noiseGen.envelope());
+        fn (3, "pitch", pitchEnvelope);
+        for (int i = 0; i < fmEngine.operatorCount(); ++i)
+            fn (4 + i, ops[i], fmEngine.operatorEnvelope (i));
+    }
+    // The stages before the block's parameters, so that an envelope they stop
+    // (a release from the value 0: rate 0) is reported with juce::ADSR's rate.
+    void snapshotReleaseStages() noexcept
+    {
+        relPrevStage.fill (0);
+        forEachTracedEnvelope ([&] (int k, const char*, const rdh::synth::Envelope& e) { relPrevStage[(size_t) k] = (std::uint8_t) e.getStage(); });
+    }
+    // After this block's parameters, before it is drawn: every envelope that
+    // is not idle (stage 1 attack .. 4 release, value, value at the note-off,
+    // release rate, juce::ADSR's release rate, sustain, release), then what
+    // decides whether each one is heard, and which FM operators were given new
+    // envelope values since the last block.
+    juce::String describeReleaseBlock()
+    {
+        juce::String s;
+        forEachTracedEnvelope ([&] (int k, const char* kind, const rdh::synth::Envelope& e)
+        {
+            const auto& p = e.getParameters();
+            if (! e.isActive())
+            {
+                if (relPrevStage[(size_t) k] == 4)   // stopped by this block's parameters
+                    s << "RELSTOP v" << relTraceVoice << " " << kind << " start=" << relG9 (e.getReleaseStart())
+                      << " juce=" << relG9 (e.getJuceReleaseRate()) << " sus=" << relG9 (p.sustain) << " rel=" << relG9 (p.release) << "\n";
+                return;
+            }
+            s << "REL v" << relTraceVoice << " " << kind << " st=" << e.getStage() << " val=" << relG9 (e.getValue())
+              << " start=" << relG9 (e.getReleaseStart()) << " rate=" << relG9 (e.getReleaseRate())
+              << " juce=" << relG9 (e.getJuceReleaseRate()) << " sus=" << relG9 (p.sustain) << " rel=" << relG9 (p.release) << "\n";
+        });
+        int changed = 0;
+        for (int i = 0; i < fmEngine.operatorCount(); ++i)
+        {
+            const auto& p = fmEngine.operatorEnvelope (i).getParameters();
+            auto& q = relTraceOpParams[(size_t) i];
+            if (! juce::exactlyEqual (p.attack, q.attack) || ! juce::exactlyEqual (p.decay, q.decay)
+                || ! juce::exactlyEqual (p.sustain, q.sustain) || ! juce::exactlyEqual (p.release, q.release))
+                changed |= 1 << i;
+            q = p;
+        }
+        if (s.isNotEmpty())
+            s << "AUD v" << relTraceVoice << " fm=" << (fmEngine.isEnabled() ? 1 : 0) << " adsr=" << (fmEngine.usesAdsr() ? 1 : 0)
+              << " noise=" << (noiseGen.isEnabled() ? 1 : 0) << " fpath=" << (voiceFilterPath ? 1 : 0)
+              << " famt=" << relG9 (filterEnvAmount) << " pamt=" << relG9 (pitchEnvAmountSemitones) << " opchg=" << changed << "\n";
+        return s;
+    }
+    void traceReleaseNoteOff()
+    {
+        forEachTracedEnvelope ([&] (int, const char* kind, const rdh::synth::Envelope& e)
+        {
+            if (! e.isActive())
+                return;
+            const auto& p = e.getParameters();
+            *relTraceSink << "RELOFF pos=" << relTracePos << " v" << relTraceVoice << " " << kind << " st=" << e.getStage()
+                          << " val=" << relG9 (e.getValue()) << " sus=" << relG9 (p.sustain) << " rel=" << relG9 (p.release)
+                          << " n=" << (e.isReleasing() ? 2 : 1) << "\n";
+        });
     }
    #endif
 
@@ -1333,14 +1424,14 @@ private:
     float  unisonDetuneCents       = 10.0f;
     float  pitchEnvAmountSemitones = 0.0f;
 
-    juce::ADSR      oscEnv;
-    juce::ADSR      pitchEnvelope;
+    rdh::synth::Envelope      oscEnv;
+    rdh::synth::Envelope      pitchEnvelope;
     RdhIIRFilter    iirFilter[1];
 
     // Modulation state. filterEnv is a modulation EG —
     // deliberately NOT part of anyEnvelopeActive(): it produces no gain, so a
     // voice whose amp EGs are idle is silent and must be returned regardless.
-    juce::ADSR filterEnv;
+    rdh::synth::Envelope filterEnv;
     juce::LinearSmoothedValue<float> cutoffSmoothed { 8000.0f };
     float  filterEnvAmount = 0.0f;
     float  resoTarget      = 1.0f;
@@ -1415,11 +1506,11 @@ private:
     static inline const VoiceBlockContext noBlockContext {};
     const VoiceBlockContext* blockCtx = &noBlockContext;
     rdh::synth::TwoPoleGlide ampCorr;   // added to the amp envelope, moved to 0
-    juce::ADSR ampOldCopy;              // the envelope with the old values, kept until the block's first sample
+    rdh::synth::Envelope ampOldCopy;              // the envelope with the old values, kept until the block's first sample
     double ampLastDelta = 0.0;
     bool   ampCorrFresh = false;        // a correction began in this block, nothing drawn yet
     rdh::synth::TwoPoleGlide fenvCorr;  // the same for the filter envelope (voice filter path)
-    juce::ADSR fenvOldCopy;
+    rdh::synth::Envelope fenvOldCopy;
     double fenvLastDelta = 0.0;
     bool   fenvCorrFresh = false;
     // Filter moves: direct form I state and coefficients, the legacy move's
@@ -1436,4 +1527,12 @@ private:
     // library call or extra arithmetic there changed how the compiler laid
     // out the loop, +1 to +3% instructions for every voice).
     std::vector<float> fadeGain;
+   #if RDH_TEST_HOOKS
+    // Release traces (last, so the other members keep their offsets).
+    juce::String*        relTraceSink = nullptr;
+    int                  relTraceVoice = 0;
+    std::int64_t         relTracePos = 0;
+    std::array<juce::ADSR::Parameters, rdh::synth::FMEngine::MAX_OPERATORS> relTraceOpParams {};
+    std::array<std::uint8_t, 4 + rdh::synth::FMEngine::MAX_OPERATORS> relPrevStage {};
+   #endif
 };

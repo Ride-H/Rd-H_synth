@@ -165,6 +165,15 @@
     --trace-ramp       : after every block print "RAMP b=<block> pos=<sample>"
                          and the parameter-change moves (volume glide, legacy
                          filter move, each voice's corrections and filter move).
+    --trace-release    : after every block print "RELB b=<block> pos=<sample>",
+                         then each voice's envelopes that are not idle after
+                         the block's parameters ("REL ..."), those the block's
+                         parameters stopped ("RELSTOP ..."), what decides
+                         whether they are heard ("AUD ...") and the note-offs
+                         in the block ("RELOFF pos=<sample> ...": the end of the
+                         part of the block drawn before the note-off, which is
+                         the event's sample unless JUCE drew events closer
+                         than its minimum sub-block together).
   ==============================================================================
 */
 
@@ -866,6 +875,9 @@ int main (int argc, char* argv[])
     const bool traceFade = args.containsOption ("--trace-fade");
    #if RDH_TEST_HOOKS
     const bool traceRamp = args.containsOption ("--trace-ramp");
+    const bool traceRelease = args.containsOption ("--trace-release");
+    if (traceRelease)
+        proc.setReleaseTraceForTesting (true);
    #endif
    #if RDH_TEST_HOOKS
     if (const int i = args.indexOfOption ("--test-load-at"); i >= 0 && i + 1 < args.size())
@@ -908,7 +920,8 @@ int main (int argc, char* argv[])
         || args.containsOption ("--midload-split") || args.containsOption ("--load-during-read")
         || args.containsOption ("--load-begin-only") || args.containsOption ("--trace-voice-params") || args.containsOption ("--noise-seed")
         || args.containsOption ("--test-load-at") || args.containsOption ("--prepare-at")
-        || args.containsOption ("--ramp") || args.containsOption ("--block-pattern") || args.containsOption ("--trace-ramp"))
+        || args.containsOption ("--ramp") || args.containsOption ("--block-pattern") || args.containsOption ("--trace-ramp")
+        || args.containsOption ("--trace-release"))
     {
         std::cerr << "the preset-switch options need a test build (RDH_TEST_HOOKS)\n";
         return 1;
@@ -1069,6 +1082,8 @@ int main (int argc, char* argv[])
             std::cout << "FADE b=" << blockIndex << " pos=" << pos << " " << proc.tracePresetSwitch() << "\n";
         if (traceRamp)
             std::cout << "RAMP b=" << blockIndex << " pos=" << pos << " " << proc.traceRamps() << "\n";
+        if (traceRelease)
+            std::cout << "RELB b=" << blockIndex << " pos=" << pos << "\n" << proc.traceRelease();
         if (trace)
             std::cout << "TRACE b=" << blockIndex << " pos=" << pos << " " << proc.traceAutoReduce() << "\n";
         if (traceMpe)

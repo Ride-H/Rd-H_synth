@@ -1150,6 +1150,11 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     const bool ampSustainChanged  = prevP != nullptr && ! juce::exactlyEqual (prevP->adsr.sustain, adsrParams.sustain);
     const bool fenvSustainChanged = prevP != nullptr && ! juce::exactlyEqual (prevP->fenv.sustain, fenvParams.sustain);
 
+   #if RDH_TEST_HOOKS
+    if (releaseTraceOn)
+        for (auto* v : voiceCache)
+            v->snapshotReleaseStages();   // before this block's parameters (an envelope they stop is reported)
+   #endif
     // Apply all params to voices — raw pointer loop, no dynamic_cast.
     for (auto* v : voiceCache)
     {
@@ -1226,6 +1231,14 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
                                 && prevP != nullptr && ! juce::exactlyEqual (prevP->volume, P.volume)
                                 && anyVoiceActive();
 
+   #if RDH_TEST_HOOKS
+    if (releaseTraceOn)
+        for (size_t i = 0; i < voiceCache.size(); ++i)
+        {
+            voiceCache[i]->setReleaseTraceSink (&releaseTrace, (int) i);
+            releaseTrace << voiceCache[i]->describeReleaseBlock();
+        }
+   #endif
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
     arActiveVoices.store (synth.countSoundingVoices(), std::memory_order_relaxed);
     // The legacy move advances on this block's multiples of 16 of the running
@@ -1577,6 +1590,15 @@ void RdhSynthAudioProcessor::setStateInformation (const void* data, int sizeInBy
 //==============================================================================
 void RdhSynthAudioProcessor::setPresetSwitchGainOffForTesting (bool off) noexcept               { presetSwitchGainOff = off; }
 void RdhSynthAudioProcessor::setPresetSwitchGainLogForTesting (std::vector<float>* log) noexcept { presetSwitchGainLog = log; }
+
+void RdhSynthAudioProcessor::setReleaseTraceForTesting (bool on) noexcept { releaseTraceOn = on; }
+
+juce::String RdhSynthAudioProcessor::traceRelease()
+{
+    juce::String s;
+    std::swap (s, releaseTrace);
+    return s;
+}
 
 juce::String RdhSynthAudioProcessor::traceRamps() const
 {

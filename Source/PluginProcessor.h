@@ -173,6 +173,10 @@ public:
     // generation and the load count, whether a commit was tried / made.
     juce::String tracePresetSwitch() const;
     juce::String traceRamps() const;   // the parameter-change moves (--trace-ramp)
+    // Envelope releases (--trace-release): each block's envelope states after its
+    // parameters and the note-offs in it; traceRelease returns and clears them.
+    void setReleaseTraceForTesting (bool on) noexcept;
+    juce::String traceRelease();
     // Every voice's settings: waveforms, amp envelope, filter coefficients, FM.
     juce::StringArray describeVoiceSettings() const;
     // Deterministic noise (renderer): voice i gets seed + i.
@@ -306,6 +310,8 @@ private:
     bool anyVoiceActive() const noexcept;
     void applyPresetSwitchGain (juce::AudioBuffer<float>&, SwitchState state) noexcept;
    #if RDH_TEST_HOOKS
+    bool                releaseTraceOn = false;
+    juce::String        releaseTrace;
     bool                presetSwitchGainOff = false;
     std::vector<float>* presetSwitchGainLog = nullptr;
     struct SwitchTrace { SwitchState state = SwitchState::Normal; int fadePos = 0; std::uint32_t g1 = 0, g2 = 0;
