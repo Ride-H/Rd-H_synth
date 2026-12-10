@@ -20,6 +20,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "WaveTable.h"
+#include "Envelope.h"
 #include "Dx7Algorithms.h"
 #include "RateLevelEG.h"
 #include <array>
@@ -116,6 +117,7 @@ public:
     void noteOff() { adsr.noteOff(); }
     void reset()   { adsr.reset(); phase = 0.0; prevOut1 = prevOut2 = 0.0f; }
     bool isActive() const { return adsr.isActive(); }
+    const Envelope& envelope() const noexcept { return adsr; }
 
     // Block-rate pitch/ratio modulation writes the scaled
     // increment; hot layout unchanged. Same audio thread as process() — no race.
@@ -174,7 +176,7 @@ private:
         if (phase >= 1.0) phase -= 1.0;
     }
 
-    juce::ADSR adsr;
+    Envelope   adsr;
     double     phase          = 0.0;
     double     phaseInc       = 0.0;
     float      velocity       = 1.0f;
@@ -231,7 +233,7 @@ public:
         for (auto& e : rlEg)
             e.prepare (osRate);
         // A new sample rate must reach the operator ADSRs even when their
-        // times are unchanged: juce::ADSR::setSampleRate does not recompute
+        // times are unchanged: Envelope::setSampleRate (as juce::ADSR's) does not recompute
         // its rates, setParameters does.
         for (auto& c : opCold)
             c.lastA = c.lastD = c.lastS = c.lastR = -1.0f;
@@ -464,6 +466,11 @@ public:
             return;   // keep the old set's topology until the fade completes
         buildTopology (id);
     }
+
+    // Read-only state for the test builds' release traces.
+    const Envelope& operatorEnvelope (int i) const noexcept { return ops[(size_t) i].envelope(); }
+    int  operatorCount() const noexcept { return activeOpCount; }
+    bool usesAdsr() const noexcept { return egMode == EgMode::Adsr; }
 
    #ifdef RDH_ENGINE_PROBES
     const FMOperator& probeOperator (int i) const noexcept { return ops[(size_t) i]; }

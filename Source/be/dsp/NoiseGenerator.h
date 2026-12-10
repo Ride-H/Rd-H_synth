@@ -9,6 +9,7 @@
 
 #pragma once
 #include <JuceHeader.h>
+#include "Envelope.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -84,6 +85,7 @@ public:
     }
 
     bool isActive()  const { return adsr.isActive(); }
+    const Envelope& envelope() const noexcept { return adsr; }   // read-only (test traces)
     bool isEnabled() const { return enabled; }
 
     // Returns one audio-rate noise sample (White/Pink/Brown) with noise EG applied.
@@ -192,7 +194,7 @@ private:
     }
 
     uint64_t   state[2]   {};
-    juce::ADSR adsr;
+    Envelope   adsr;
     double     sampleRate  = 44100.0;
     float      velocity    = 1.0f;
     bool       enabled     = false;

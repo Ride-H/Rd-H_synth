@@ -48,7 +48,7 @@ cmake --build build --target RdhRender --parallel
     [--midbuiltin <n>] [--midstate <file>] [--midaimatch <7 values>] [--midload-split <preset> <ms>] \
     [--load-during-read <preset> <ms>] [--load-begin-only <preset> [--load-end-at <ms>]] [--test-load-at <ms>] [--prepare-at <ms>] \
     [--trace-fade] [--fade-gain-off] [--fade-gain-f32 <file>] [--trace-voice-params] [--noise-seed <n>] \
-    [--ramp <id> <from> <to> <t0> <t1>] [--block-pattern <n,n,...>] [--trace-ramp]
+    [--ramp <id> <from> <to> <t0> <t1>] [--block-pattern <n,n,...>] [--trace-ramp] [--trace-release]
 ./build/RdhRender_artefacts/Release/RdhRender --dump-dx7      # DX7 アルゴリズム表（接続・キャリア・フィードバックの入口と出口）を出力
 ./build/RdhRender_artefacts/Release/RdhRender --list-params   # 全パラメーターの ID・既定値・バージョンヒント、選択肢の名前、MPE 対応の名乗り
 ```
@@ -84,6 +84,7 @@ cmake --build build --target RdhRender --parallel
 | `--ramp <id> <from> <to> <t0> <t1>` | <t0> 秒から <t1> 秒まで、ブロックの頭ごとにパラメーターを <from> から <to> への直線の値にする（<t1> の後に最後の値を 1 回。複数指定可。オートメーションの追従の検査用。テスト用のビルド） |
 | `--block-pattern <n,n,...>` | ブロックの長さを列の順に繰り返す（1〜8192。いちばん長い値で準備する。テスト用のビルド） |
 | `--trace-ramp` | ブロックごとに、パラメーターの変更の移しの状態（音量・従来の経路のフィルター・各ボイスの補正とフィルターの移し）を出力（テスト用のビルド） |
+| `--trace-release` | ブロックごとに、各ボイスのエンベロープの段・値・離鍵の時の値・リリースの率と、ブロックの中の離鍵を出力（エンベロープのリリースの検査用。テスト用のビルド） |
 
 出力に NaN / Inf が含まれる場合は終了コード 2 で失敗します。
 
@@ -117,16 +118,18 @@ cmake --build build --target RdhAutoReduceTest RdhEngineTest --parallel
 ```
 
 MPE の検証（標準ライブラリのみ・数秒）、極端なピッチで出力が有界であることの検証、発音中のプリセットの切替の検証、
-発音中のパラメーターの変更の検証、
-ベンドの平滑化と OSC の位相の単体テスト:
+発音中のパラメーターの変更の検証、エンベロープのリリースの検証、
+ベンドの平滑化と OSC の位相とエンベロープの単体テスト:
 
 ```sh
 python3 test_presets/verify_mpe.py ./build/RdhRender_artefacts/Release/RdhRender
 python3 test_presets/verify_osc_range.py ./build/RdhRender_artefacts/Release/RdhRender
 python3 test_presets/verify_preset_switch.py ./build/RdhRender_artefacts/Release/RdhRender
 python3 test_presets/verify_param_click.py ./build/RdhRender_artefacts/Release/RdhRender
-cmake --build build --target RdhMpeTest --parallel
+python3 test_presets/verify_release.py ./build/RdhRender_artefacts/Release/RdhRender
+cmake --build build --target RdhMpeTest RdhEnvelopeTest --parallel
 ./build/RdhMpeTest_artefacts/Release/RdhMpeTest
+./build/RdhEnvelopeTest_artefacts/Release/RdhEnvelopeTest
 ```
 
 ## CI と同じ検証をローカルで走らせる

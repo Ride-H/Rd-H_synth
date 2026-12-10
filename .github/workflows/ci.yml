@@ -65,6 +65,11 @@ jobs:
           cmake --build build-ci --target RdhRateLevelEGTest --parallel 3
           ./build-ci/RdhRateLevelEGTest
 
+      - name: ADSR envelope unit test (release rule, same values as juce::ADSR elsewhere)
+        run: |
+          cmake --build build-ci --target RdhEnvelopeTest --parallel 3
+          ./build-ci/RdhEnvelopeTest_artefacts/Release/RdhEnvelopeTest
+
       - name: CPU auto reduce unit and engine tests
         run: |
           cmake --build build-ci --target RdhAutoReduceTest RdhEngineTest --parallel 3
@@ -91,6 +96,9 @@ jobs:
       - name: Verify parameter changes while notes sound (no click)
         run: python3 test_presets/verify_param_click.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
+      - name: Verify envelope releases (note-off before the sustain stage)
+        run: python3 test_presets/verify_release.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
       - name: Plugin code has no test entry points
         # nm writes to files so that a failing nm stops the step; each file must
         # show a symbol known to be there before its absence check means anything.
@@ -101,7 +109,8 @@ jobs:
           grep -q getAutoReduceStatus plugin.syms || { echo "plugin code symbols not readable"; exit 1; }
           for s in setSimulatedLoadForTesting setMpeForceSegments traceMpe writeLog \
                    setPresetSwitchGainOffForTesting setPresetSwitchGainLogForTesting tracePresetSwitch \
-                   describeVoiceSettings seedNoiseForTesting traceRamps; do
+                   describeVoiceSettings seedNoiseForTesting traceRamps \
+                   traceRelease setReleaseTraceForTesting; do
             grep -q "$s" render.syms || { echo "renderer symbols not readable ($s)"; exit 1; }
             if grep -q "$s" plugin.syms; then
               echo "test entry point $s found in the plugin code"; exit 1

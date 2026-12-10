@@ -138,6 +138,22 @@ target_include_directories(RdhRateLevelEGTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR
 target_compile_features(RdhRateLevelEGTest PRIVATE cxx_std_17)
 
 # ==============================================================================
+# Unit test for the ADSR envelope (rdh::synth::Envelope against juce::ADSR)
+# ==============================================================================
+juce_add_console_app(RdhEnvelopeTest PRODUCT_NAME "RdhEnvelopeTest")
+juce_generate_juce_header(RdhEnvelopeTest)
+target_sources(RdhEnvelopeTest PRIVATE render/EnvelopeTest.cpp)
+target_include_directories(RdhEnvelopeTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source/be/dsp)
+target_compile_definitions(RdhEnvelopeTest PRIVATE JUCE_STANDALONE_APPLICATION=1)
+target_link_libraries(RdhEnvelopeTest
+    PRIVATE
+        juce::juce_audio_basics
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)
+
+# ==============================================================================
 # Unit test for the CPU auto reduce logic (plain C++17, no JUCE)
 # ==============================================================================
 add_executable(RdhAutoReduceTest render/AutoReduceTest.cpp)
