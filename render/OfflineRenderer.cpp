@@ -174,6 +174,23 @@
                          part of the block drawn before the note-off, which is
                          the event's sample unless JUCE drew events closer
                          than its minimum sub-block together).
+    --trace-lfo-filter : after every block print "LFT b=<block> pos=<sample>",
+                         then what decides whether an LFO moves the filter
+                         ("LFB ...": each LFO before it advances as depth, Hz,
+                         wave, phase offset, phase, increment per sample and
+                         held value; the instance sources; cutoff, resonance
+                         and sample rate; every slot as source:dest:amount:
+                         curve:enable), each voice's entries and exits ("LFE"),
+                         joins at a block boundary ("LFC v=<voice> pos=<grid>
+                         dF=<log2> dQ=<log2>"), the values looked ahead at each
+                         multiple of 16 for the point 16 samples on, the values
+                         at an entry, at a rate change and every 4 samples while
+                         the filter envelope starts ("LFG v=<voice> pos=<point> f=<cutoff>
+                         q=<resonance> fq=<with the envelope and corrections>
+                         qq=<...>"), the midpoint coefficients ("LFM v=<voice>
+                         pos=<sample> g= k= a1= a2= a3="), then each voice at the
+                         block end ("LFV v=<voice> act=<sounding> on=<on the LFO
+                         path>").
   ==============================================================================
 */
 
@@ -878,6 +895,9 @@ int main (int argc, char* argv[])
     const bool traceRelease = args.containsOption ("--trace-release");
     if (traceRelease)
         proc.setReleaseTraceForTesting (true);
+    const bool traceLfoFilter = args.containsOption ("--trace-lfo-filter");
+    if (traceLfoFilter)
+        proc.setLfoTraceForTesting (true);
    #endif
    #if RDH_TEST_HOOKS
     if (const int i = args.indexOfOption ("--test-load-at"); i >= 0 && i + 1 < args.size())
@@ -921,7 +941,7 @@ int main (int argc, char* argv[])
         || args.containsOption ("--load-begin-only") || args.containsOption ("--trace-voice-params") || args.containsOption ("--noise-seed")
         || args.containsOption ("--test-load-at") || args.containsOption ("--prepare-at")
         || args.containsOption ("--ramp") || args.containsOption ("--block-pattern") || args.containsOption ("--trace-ramp")
-        || args.containsOption ("--trace-release"))
+        || args.containsOption ("--trace-release") || args.containsOption ("--trace-lfo-filter"))
     {
         std::cerr << "the preset-switch options need a test build (RDH_TEST_HOOKS)\n";
         return 1;
@@ -1084,6 +1104,8 @@ int main (int argc, char* argv[])
             std::cout << "RAMP b=" << blockIndex << " pos=" << pos << " " << proc.traceRamps() << "\n";
         if (traceRelease)
             std::cout << "RELB b=" << blockIndex << " pos=" << pos << "\n" << proc.traceRelease();
+        if (traceLfoFilter)
+            std::cout << "LFT b=" << blockIndex << " pos=" << pos << "\n" << proc.traceLfoFilter();
         if (trace)
             std::cout << "TRACE b=" << blockIndex << " pos=" << pos << " " << proc.traceAutoReduce() << "\n";
         if (traceMpe)

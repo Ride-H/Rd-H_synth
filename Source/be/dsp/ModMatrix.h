@@ -7,7 +7,11 @@
     (block-rate by design). It never touches the audio signal itself — it only
     produces offsets that the processor applies to the *effective* parameter
     values before distributing them to voices. With no slot enabled the
-    processor skips evaluate() entirely (zero cost when unused).
+    processor skips evaluate() entirely (zero cost when unused). One
+    exception: while a live slot with an LFO source (and the LFO's depth not
+    0) moves Cutoff or Reso, the voices evaluate the filter part again at every
+    16th sample of the running position (LfoFilter.h), so the filter follows
+    the LFO without block steps.
 
     Aggregated modulation is clamped to ±1 per destination BEFORE scaling
     so stacked slots cannot run away. Scales per destination:
@@ -236,6 +240,9 @@ public:
         return o;
     }
 
+    // The sources' value for one slot (also used for the filter part evaluated by the voices).
+    static float sourceValue (const ModSources& s, int source) noexcept { return pick (s, source); }
+
 private:
     static float pick (const ModSources& s, int source) noexcept
     {
@@ -250,6 +257,7 @@ private:
         }
     }
 
+public:
     // Sign-preserving curve: sign(x)·|x|^γ (bipolar sources keep polarity).
     static float applyCurve (float x, int curve) noexcept
     {

@@ -22,6 +22,7 @@
 #include "dsp/ModMatrix.h"
 #include "dsp/TwoPoleGlide.h"
 #include "dsp/Envelope.h"
+#include "dsp/LfoFilter.h"
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -50,14 +51,16 @@ struct LegacyFilterMove
 // (the voices keep a pointer to it): whether a change may begin a correction
 // (false in a block that switches a preset at zero output), the running
 // position of the block's first sample (the filter moves update on its
-// multiples of 16 and 4), and the legacy path's move (nullptr while the voice
-// filter path is on).
+// multiples of 16 and 4), the legacy path's move (nullptr while the voice
+// filter path is on), and the LFO on the filter (nullptr when no LFO moves
+// Cutoff or Reso in this block).
 struct VoiceBlockContext
 {
     bool                    rampsAllowed = false;
     std::int64_t            pos = 0;
     const LegacyFilterMove* legacy = nullptr;
     bool                    legacyMoving = false;   // legacy != nullptr and its move is under way
+    const rdh::synth::LfoFilterContext* lfo = nullptr;
 };
 
 //==============================================================================
@@ -153,6 +156,11 @@ public:
             setFMPitchRatioFactors (eval.pitch, eval.ratio);
             cutoffSmoothed.setCurrentAndTargetValue (eval.cutoff);   // not the previous note's value
             resoTarget = eval.reso;
+        }
+        if (blockCtx->lfo != nullptr)   // an LFO moves the filter: the note starts on the voice's move
+        {
+            captureLfoNotes();
+            startLfoMove();
         }
         noteGain = noteGainStart = noteGainTarget = eval.gain;
         noteGainPos = mpeRampLength;
@@ -287,7 +295,7 @@ public:
         }
         else if (ramping())
         {
-            if (renderSamples<true> (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
+            if (renderRamping (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
                 return;
         }
         else if (renderSamples (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
@@ -376,6 +384,7 @@ public:
         else if (filterMoving && dfWarm >= 2)
             iirFilter[0].setCoefficients (juce::IIRCoefficients (dfC[0], dfC[1], dfC[2], 1.0, dfC[3], dfC[4]));
         filterMoving = false;
+        lfoPath = dfLoad = svfOn = false;
     }
 
     // Re-preparing at the same sample rate (the synthesiser does not pass it
@@ -462,12 +471,19 @@ public:
         if (jumpBase)
             cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
         voiceBase = cutoffSmoothed.getCurrentValue();
+        float baseF = voiceBase, baseQ = resoTarget;
+        if (lfoPath && blockCtx->lfo != nullptr)   // the LFO path: the values at the block's first multiple of 16
+        {
+            const auto& c = *blockCtx->lfo;
+            c.filterAt (c.grid, lfoNotes, c.notePath ? lfoNumNotes : 0, baseF, baseQ);
+            keepLfoRef (c);
+        }
         rdh::synth::Envelope e = filterEnv;
         const float fenv = e.getNextSample() + (float) fenvCorr.s2;
         const double sr = getSampleRate();
-        const double eff = juce::jlimit (20.0, sr * 0.49, (double) (voiceBase * std::exp2f (fenv * filterEnvAmount * 7.0f)));
+        const double eff = juce::jlimit (20.0, sr * 0.49, (double) (baseF * std::exp2f (fenv * filterEnvAmount * 7.0f)));
         corrF.offset (std::log2 (f0) - std::log2 (eff) - corrF.s2);
-        corrQ.offset (std::log2 (q0) - std::log2 ((double) resoTarget) - corrQ.s2);
+        corrQ.offset (std::log2 (q0) - std::log2 ((double) baseQ) - corrQ.s2);
         if (egStarts)
         {
             // Fine updates for the attack, then every 16 samples until the
@@ -479,6 +495,84 @@ public:
         }
         beginFilterMove (false);
     }
+
+    // An LFO on the filter (the block context's `lfo`), once per block while
+    // it is set or was set in the previous block, after the block's filter
+    // setters and applyNoteMatrix and before beginVoiceFilterMove. A sounding
+    // voice enters the LFO path (the move re-anchored to the context's values)
+    // or leaves it (re-anchored to the normal path's values); on the path, a
+    // change of the context's values or the voice's note slots against those
+    // its coefficients were anchored to is joined at the block's first
+    // multiple of 16 (which may lie past a short block: a block without one
+    // still updates the coefficients during a fine section) by adding the log2
+    // difference to the corrections. Both sides are evaluated with this block's
+    // LFO phases and increments, so the difference holds only the compared
+    // values (not a rate change, which could put a waveform's jump between
+    // them).
+    void lfoFilterBlock() noexcept
+    {
+        const auto* c = blockCtx->lfo;
+        if (c == nullptr)
+        {
+            if (lfoPath)
+                leaveLfoPath();
+            return;
+        }
+        if (! blockCtx->rampsAllowed || ! isVoiceActive())
+            return;
+        if (! lfoPath || ! filterMoving || filterMoveLegacy)
+        {
+            enterLfoPath();
+            return;
+        }
+        // A rate change is not joined (the phase runs on), but the value looked
+        // ahead for this block's first multiple of 16 was extrapolated with the
+        // old increment: a jump of the waveform in between would come back 16
+        // samples later. The filter takes its current and next values from this
+        // block again, at its first sample.
+        if (svfOn && (! rdh::synth::TwoPoleGlide::same (c->lfo[0].inc, lfoRef.lfo[0].inc)
+                      || ! rdh::synth::TwoPoleGlide::same (c->lfo[1].inc, lfoRef.lfo[1].inc)))
+            dfFirst = true;
+        const int nn = c->notePath ? lfoNumNotes : 0;
+        if (! c->sameValuesAs (lfoRef) || ! rdh::synth::LfoFilterContext::sameNotes (lfoNotes, nn, lfoRefNotes, lfoRefNumNotes))
+        {
+            for (int i = 0; i < 2; ++i)
+            {
+                lfoRef.lfo[i].phase = c->lfo[i].phase;
+                lfoRef.lfo[i].inc   = c->lfo[i].inc;
+            }
+            lfoRef.start = c->start;
+            float fP, qP, fC, qC;
+            lfoRef.filterAt (c->grid, lfoRefNotes, lfoRefNumNotes, fP, qP);
+            c->filterAt (c->grid, lfoNotes, nn, fC, qC);
+            const double dF = std::log2 ((double) fP) - std::log2 ((double) fC);
+            const double dQ = std::log2 ((double) qP) - std::log2 ((double) qC);
+            if (! rdh::synth::TwoPoleGlide::same (dF, 0.0))
+                corrF.offset (dF);
+            if (! rdh::synth::TwoPoleGlide::same (dQ, 0.0))
+                corrQ.offset (dQ);
+           #if RDH_TEST_HOOKS
+            if (lfoTraceSink != nullptr)
+            {
+                char buf[120];
+                std::snprintf (buf, sizeof (buf), "LFC v=%d pos=%lld dF=%.17g dQ=%.17g\n", lfoTraceVoice, (long long) c->grid, dF, dQ);
+                *lfoTraceSink << buf;
+            }
+           #endif
+        }
+        keepLfoRef (*c);
+    }
+
+    bool isOnLfoPath() const noexcept { return lfoPath; }
+
+    // After a switch at zero output (the filter state cleared and the moves
+    // ended): a sounding voice starts the LFO path again from the context.
+    void restartLfoFilter() noexcept
+    {
+        if (blockCtx->lfo != nullptr && isVoiceActive())
+            startLfoMove();
+    }
+
     void setFilterEnvAmount (float a)                          { filterEnvAmount = a; }
     void setPitchModFactor  (double f)                         { pitchModFactor = f; }
 
@@ -581,6 +675,7 @@ public:
     // voices render each block; the lines are read by offline release checks.
     // Floats are printed with 9 significant digits (exact for float).
     void setReleaseTraceSink (juce::String* sink, int voiceIndex) noexcept { relTraceSink = sink; relTraceVoice = voiceIndex; }
+    void setLfoTraceSink (juce::String* sink, int voiceIndex) noexcept     { lfoTraceSink = sink; lfoTraceVoice = voiceIndex; }
     static juce::String relG9 (float v)
     {
         char b[40];
@@ -706,6 +801,8 @@ public:
     {
         const auto e = evaluateNoteMatrix();
         setFilterTarget (e.cutoff, e.reso, filterPath);
+        if (blockCtx->lfo != nullptr)
+            captureLfoNotes();
         pitchModFactor = (double) e.pitch;
         setFMPitchRatioFactors (e.pitch, e.ratio);
         for (int i = 0; i < 4; ++i)
@@ -823,12 +920,22 @@ public:
    #endif
 
 private:
+    // A move or correction is under way (see renderSamples).
+    bool renderRamping (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
+                        double sr, double baseF, float gainScale) noexcept
+    {
+        return lfoPath ? renderSamples<true, true> (target, targetStart, n, absStart, sr, baseF, gainScale)
+                       : renderSamples<true> (target, targetStart, n, absStart, sr, baseF, gainScale);
+    }
+
     // The per-sample voice loop (kept out of line so that what calls it, with
     // or without MPE, does not change how it is compiled). Adds n samples to
     // target from targetStart; absStart is the same position in the block
     // (fade log). Returns true when an auto reduce fade ended and stopped the
     // voice.
-    template <bool Ramping = false>
+    // Lfo: the LFO path's filter (it does not change inside the loop; a loop
+    // of its own, so that the other moves are compiled as before).
+    template <bool Ramping = false, bool Lfo = false>
     RDH_NOINLINE bool renderSamples (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
                                      double sr, double baseF, float gainScale) noexcept
     {
@@ -869,7 +976,7 @@ private:
                     envVal += (float) ampCorr.step();
 
             // --- FM (NOT multiplied by gainScale or oscEnv; has its own EG) ---
-            const float fmSamp = Ramping ? fmEngine.template processSample<1>() : fmEngine.template processSample<0>();
+            const float fmSamp = fmEngine.template processSample<Ramping ? (Lfo ? 2 : 1) : 0>();
 
             // --- Noise ---
             const float noiseRaw      = noiseGen.processSample();
@@ -890,7 +997,10 @@ private:
             {
                 if (filterMoving)
                 {
-                    filtered = filterMoveSample (toFilter, absStart + i, sr);
+                    if constexpr (Lfo)
+                        filtered = lfoSvfSample (toFilter, absStart + i, sr);
+                    else
+                        filtered = filterMoveSample (toFilter, absStart + i, sr);
                     moved = true;
                 }
             }
@@ -988,7 +1098,7 @@ private:
                 float* workChannels[1] = { noteWork.data() };
                 juce::AudioBuffer<float> work (workChannels, 1, len);
                 const bool ended = ramping()
-                                 ? renderSamples<true> (work, 0, len, startSample + done, sr, baseFreqHz * pitchModFactor * r, gainScale)
+                                 ? renderRamping (work, 0, len, startSample + done, sr, baseFreqHz * pitchModFactor * r, gainScale)
                                  : renderSamples (work, 0, len, startSample + done, sr, baseFreqHz * pitchModFactor * r, gainScale);
                 if (noteGainPos >= mpeRampLength)          // settled: one gain for the segment
                 {
@@ -1018,8 +1128,8 @@ private:
                 if (ended)
                     return true;
             }
-            else if (ramping() ? renderSamples<true> (buffer, startSample + done, len, startSample + done, sr,
-                                                      baseFreqHz * pitchModFactor * r, gainScale)
+            else if (ramping() ? renderRamping (buffer, startSample + done, len, startSample + done, sr,
+                                                baseFreqHz * pitchModFactor * r, gainScale)
                                : renderSamples (buffer, startSample + done, len, startSample + done, sr,
                                                 baseFreqHz * pitchModFactor * r, gainScale))
             {
@@ -1191,7 +1301,8 @@ private:
             || ampCorr.active;   // a sustain correction still moving: the note is not over
     }
 
-    // A correction or move is under way: the block is drawn by renderSamples<true>.
+    // A correction or move is under way: the block is drawn by renderRamping
+    // (renderSamples<true, Lfo>).
     bool ramping() const noexcept { return ampCorr.active || fenvCorr.active || filterMoving; }
 
     //==========================================================================
@@ -1211,6 +1322,8 @@ private:
             voiceBase = cutoffSmoothed.getCurrentValue();
         }
         filterMoveLegacy = legacyKind;
+        if (legacyKind)
+            lfoPath = svfOn = false;
     }
 
     // From the coefficients in use to the legacy path's values by the voice's
@@ -1253,6 +1366,13 @@ private:
     // The cutoff and Q of the coefficients in use (inverse of makeLowPass).
     void currentFQ (double& f, double& q) const noexcept
     {
+        if (svfOn)   // the LFO path's filter: the values in use (the midpoint's too)
+        {
+            const double sr = getSampleRate();
+            f = juce::jlimit (20.0, sr * 0.49, std::atan (svfC.g) * sr / juce::MathConstants<double>::pi);
+            q = juce::jlimit (0.1, 10.0, 1.0 / svfC.k);
+            return;
+        }
         float c[5];
         if (filterMoving && dfWarm >= 2)
             std::copy (dfC, dfC + 5, c);
@@ -1270,10 +1390,87 @@ private:
         q = juce::jlimit (0.1, 10.0, n / nq);
     }
 
+    // The voice's note slots on Cutoff / Reso (Note Pressure / Note Slide) at
+    // the block start or the note start, as ModMatrix::noteOffsets reads them.
+    void captureLfoNotes() noexcept
+    {
+        lfoNumNotes = 0;
+        if (noteCtx == nullptr || ! noteCtx->active)
+            return;
+        const float slide = getNoteSlideTotal();
+        for (const auto& s : noteCtx->matrix->slots)
+        {
+            using M = rdh::synth::ModMatrix;
+            if (! M::isLive (s) || ! M::isNoteSource (s.source) || (s.dest != M::DstCutoff && s.dest != M::DstReso))
+                continue;
+            auto& n  = lfoNotes[lfoNumNotes++];
+            n.dest   = s.dest;
+            n.amount = s.amount;
+            n.value  = M::applyCurve (s.source == M::SrcNotePressure ? mpe.pressure : slide, s.curve);
+        }
+    }
+
+    // The context (and note slots) the voice's coefficients are anchored to.
+    void keepLfoRef (const rdh::synth::LfoFilterContext& c) noexcept
+    {
+        lfoRef = c;
+        lfoRefNumNotes = c.notePath ? lfoNumNotes : 0;
+        std::copy (lfoNotes, lfoNotes + lfoRefNumNotes, lfoRefNotes);
+    }
+
+    // A note start or a reset on the LFO path: the voice's move from its next
+    // sample, with the first coefficients from the context.
+    void startLfoMove() noexcept
+    {
+        filterMoving = true;
+        filterMoveLegacy = false;
+        lfoPath = dfLoad = true;
+        svfOn = false;
+        dfWarm = 0;
+        keepLfoRef (*blockCtx->lfo);
+       #if RDH_TEST_HOOKS
+        if (lfoTraceSink != nullptr)
+            *lfoTraceSink << "LFE v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) blockCtx->pos) << " start\n";
+       #endif
+    }
+
+    // A sounding voice enters the LFO path: its move re-anchored from the
+    // coefficients in use to the context's values.
+    void enterLfoPath() noexcept
+    {
+        lfoPath = true;
+        beginVoiceFilterMove (false, false);
+        if (! filterMoving || filterMoveLegacy)
+            lfoPath = false;
+        else if (dfWarm >= 2 && ! svfOn)   // a direct form I move was running: its history becomes the filter's state
+            lfoSvfEnter();
+       #if RDH_TEST_HOOKS
+        if (lfoTraceSink != nullptr && lfoPath)
+            *lfoTraceSink << "LFE v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) blockCtx->pos) << " enter\n";
+       #endif
+    }
+
+    // The LFO no longer moves the filter: on the voice filter path the move is
+    // re-anchored to the normal path's values, the base cutoff set to its
+    // target at once (its 5 ms ramp would move the coefficients in 64-sample
+    // steps; the correction does the ramp). When the voice path ended,
+    // renderNextBlock moves to the legacy path.
+    void leaveLfoPath() noexcept
+    {
+        lfoPath = dfLoad = svfOn = false;   // dfC and the history continue the filter in direct form I
+        if (filterMoving && ! filterMoveLegacy)
+            beginVoiceFilterMove (true, false);
+       #if RDH_TEST_HOOKS
+        if (lfoTraceSink != nullptr)
+            *lfoTraceSink << "LFE v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) blockCtx->pos) << " exit\n";
+       #endif
+    }
+
     // Ends a move where it stands: the transposed form takes the direct form's
     // state with the coefficients (the legacy path's exact ones, or those in use).
     void finishFilterMove() noexcept
     {
+        lfoPath = dfLoad = svfOn = false;
         if (! filterMoving)
             return;
         filterMoving = false;
@@ -1299,6 +1496,165 @@ private:
         const float* c = now.coefficients;
         iirFilter[0].setState (c[1] * dfX1 + c[2] * dfX2 - c[3] * dfY1 - c[4] * dfY2,
                                c[2] * dfX1 - c[4] * dfY1);
+    }
+
+    // The LFO path's values at running position `at`: the matrix's filter part
+    // there, the filter envelope `fenv` and the corrections on top (no log2 /
+    // exp2 round trip while a correction is idle), as the filter's coefficients.
+    RDH_NOINLINE rdh::synth::LfoSvf::Coeffs lfoValuesAt (std::int64_t at, float fenv, double sr) noexcept
+    {
+        float fC = voiceBase, qC = resoTarget;
+        if (const auto* lc = blockCtx->lfo)
+            lc->filterAt (at, lfoNotes, lc->notePath ? lfoNumNotes : 0, fC, qC);
+        const float  eff = juce::jlimit (20.0f, (float) (sr * 0.49), fC * std::exp2f (fenv * filterEnvAmount * 7.0f));
+        const double fq  = corrF.active ? juce::jlimit (20.0, sr * 0.49, std::exp2 (std::log2 ((double) eff) + corrF.s2)) : (double) eff;
+        const double qq  = corrQ.active ? juce::jlimit (0.1, 10.0, std::exp2 (std::log2 ((double) qC) + corrQ.s2)) : (double) qC;
+       #if RDH_TEST_HOOKS
+        if (lfoTraceSink != nullptr)
+        {
+            char buf[160];
+            std::snprintf (buf, sizeof (buf), "LFG v=%d pos=%lld f=%.9g q=%.9g fq=%.17g qq=%.17g\n",
+                           lfoTraceVoice, (long long) at, (double) fC, (double) qC, fq, qq);
+            *lfoTraceSink << buf;
+        }
+       #endif
+        return rdh::synth::LfoSvf::fromFQ (fq, qq, sr);
+    }
+
+    // The coefficients in use change: the direct form I's biquad is kept equal
+    // to them, so that every way out of the LFO path (finishFilterMove,
+    // endRamps, the re-anchor of a move, the legacy path) continues from the
+    // biquad and the input / output history as the filter would.
+    void setLfoSvfCoeffs (const rdh::synth::LfoSvf::Coeffs& c) noexcept
+    {
+        svfC = c;
+        double b[5];
+        rdh::synth::LfoSvf::biquad (c, b);
+        for (int i = 0; i < 5; ++i)
+            dfC[i] = (float) b[i];
+    }
+
+    // The filter takes over from the direct form I history and the biquad in
+    // use (their cutoff and resonance decoded): the output continues.
+    RDH_NOINLINE void lfoSvfEnter() noexcept
+    {
+        svfOn = false;
+        double f, q;
+        currentFQ (f, q);
+        setLfoSvfCoeffs (rdh::synth::LfoSvf::fromFQ (f, q, getSampleRate()));
+        lfoSvf.setFromHistory (svfC, dfX1, dfX2, dfY1, dfY2);
+        svfOn = true;
+        svfHaveNext = false;
+        dfFirst = true;
+    }
+
+    // A coefficient update of the LFO path (pos: the running position):
+    //  - at a multiple of 16 p: the value looked ahead for p (one point earlier)
+    //    is used, and the value for p + 16 is looked ahead (the filter envelope
+    //    and the corrections of p: they act 16 samples late on this path);
+    //  - at p + 8: the average of the g and k of p and p + 16;
+    //  - entering, after a note start or a reset, and after the fine section:
+    //    the value at this sample and the next multiple of 16 (no midpoint
+    //    before it);
+    //  - in the fine section (the filter envelope starting): the value here
+    //    every 4 samples.
+    RDH_NOINLINE void lfoSvfUpdate (std::int64_t pos, float fenv, double sr) noexcept
+    {
+        if (pos < fineUntil)
+        {
+            dfFirst = false;
+            setLfoSvfCoeffs (lfoValuesAt (pos, fenv, sr));
+            svfHaveNext = false;
+            return;
+        }
+        if (dfFirst || ! svfHaveNext)
+        {
+            dfFirst = false;
+            svfCur = lfoValuesAt (pos, fenv, sr);
+            setLfoSvfCoeffs (svfCur);
+            svfNext = lfoValuesAt ((pos + 16) & ~(std::int64_t) 15, fenv, sr);
+            svfHaveNext = true;
+            svfShort = (pos & 15) != 0;
+            return;
+        }
+        if ((pos & 15) == 0)
+        {
+            svfCur = svfNext;
+            setLfoSvfCoeffs (svfCur);
+            svfNext = lfoValuesAt (pos + 16, fenv, sr);
+            svfShort = false;
+        }
+        else if ((pos & 15) == 8 && ! svfShort)
+        {
+            setLfoSvfCoeffs (rdh::synth::LfoSvf::fromGK (0.5 * (svfCur.g + svfNext.g), 0.5 * (svfCur.k + svfNext.k)));
+           #if RDH_TEST_HOOKS
+            if (lfoTraceSink != nullptr)
+            {
+                char buf[200];
+                std::snprintf (buf, sizeof (buf), "LFM v=%d pos=%lld g=%.17g k=%.17g a1=%.9g a2=%.9g a3=%.9g\n", lfoTraceVoice,
+                               (long long) pos, svfC.g, svfC.k, (double) svfC.a1, (double) svfC.a2, (double) svfC.a3);
+                *lfoTraceSink << buf;
+            }
+           #endif
+        }
+    }
+
+    // One sample of the voice filter on the LFO path: the state-variable
+    // filter (the direct form I's history kept for the way out). The envelope,
+    // the base cutoff and the corrections advance as in filterMoveSample; the
+    // updates are out of line, so the per-sample part stays small.
+    float lfoSvfSample (float x, int posInBlock, double sr) noexcept
+    {
+        const std::int64_t pos = blockCtx->pos + posInBlock;
+        float fenv = 0.0f;
+        if (voiceFilterPath)
+        {
+            fenv = filterEnv.getNextSample();
+            if (fenvCorr.active)
+                fenv += (float) fenvCorr.step();
+            if (filterSubCount == 0)
+                voiceBase = cutoffSmoothed.skip (64);
+            if (++filterSubCount >= 64) filterSubCount = 0;
+        }
+        if ((pos & 15) == 0)
+        {
+            if (corrF.active) corrF.step();
+            if (corrQ.active) corrQ.step();
+        }
+        if (dfWarm < 2)   // entering: two samples as the transposed form, collecting the history
+        {
+            if (dfLoad)
+                loadLfoCoefficients (pos, fenv, sr);
+            const float y = iirFilter[0].processSingleSampleRaw (x);
+            dfX2 = dfX1; dfX1 = x; dfY2 = dfY1; dfY1 = y;
+            if (++dfWarm == 2)
+            {
+                const auto now = iirFilter[0].getCoefficients();
+                std::copy (now.coefficients, now.coefficients + 5, dfC);
+                lfoSvfEnter();
+            }
+            return y;
+        }
+        if (dfFirst || (pos & (pos < fineUntil ? 3 : 7)) == 0)
+            lfoSvfUpdate (pos, fenv, sr);
+        float y = lfoSvf.process (svfC, x);
+        JUCE_SNAP_TO_ZERO (y);
+        dfX2 = dfX1; dfX1 = x; dfY2 = dfY1; dfY1 = y;
+        return y;
+    }
+
+    // A note start or a reset on the LFO path: the first coefficients from the
+    // context, set as the transposed form's before its two warm-up samples.
+    RDH_NOINLINE void loadLfoCoefficients (std::int64_t pos, float fenv, double sr) noexcept
+    {
+        dfLoad = false;
+        const auto* lc = blockCtx->lfo;
+        if (lc == nullptr)
+            return;
+        float fC, qC;
+        lc->filterAt (pos, lfoNotes, lc->notePath ? lfoNumNotes : 0, fC, qC);
+        iirFilter[0].setCoefficients (juce::IIRCoefficients::makeLowPass (
+            sr, juce::jlimit (20.0f, (float) (sr * 0.49), fC * std::exp2f (fenv * filterEnvAmount * 7.0f)), qC));
     }
 
     // One sample of the voice filter during a move (posInBlock: the sample's
@@ -1527,7 +1883,24 @@ private:
     // library call or extra arithmetic there changed how the compiler laid
     // out the loop, +1 to +3% instructions for every voice).
     std::vector<float> fadeGain;
+    // An LFO on the filter (after the members above, which keep their
+    // offsets): the voice's move uses the context's values (lfoPath); the next
+    // sample loads the first coefficients from it (dfLoad); the voice's note
+    // slots on the filter now and in the reference its coefficients are
+    // anchored to.
+    bool lfoPath = false, dfLoad = false;
+    int  lfoNumNotes = 0, lfoRefNumNotes = 0;
+    rdh::synth::LfoFilterContext::NoteTerm lfoNotes[rdh::synth::ModMatrix::NUM_SLOTS] {};
+    rdh::synth::LfoFilterContext::NoteTerm lfoRefNotes[rdh::synth::ModMatrix::NUM_SLOTS] {};
+    rdh::synth::LfoFilterContext lfoRef;
+    // The LFO path's filter: its state, the coefficients in use, the value at
+    // the last multiple of 16 and the one looked ahead; svfOn while it runs.
+    rdh::synth::LfoSvf lfoSvf;
+    rdh::synth::LfoSvf::Coeffs svfC, svfCur, svfNext;
+    bool svfOn = false, svfHaveNext = false, svfShort = false;
    #if RDH_TEST_HOOKS
+    juce::String* lfoTraceSink = nullptr;
+    int           lfoTraceVoice = 0;
     // Release traces (last, so the other members keep their offsets).
     juce::String*        relTraceSink = nullptr;
     int                  relTraceVoice = 0;

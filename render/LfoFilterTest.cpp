@@ -1,0 +1,202 @@
+// Unit test for rdh::synth::LfoSvf (the low-pass of the LFO path). Built as the
+// CMake target RdhLfoFilterTest; exits 1 on any failure. Random inputs use
+// fixed seeds, so every run gives the same result.
+//
+// 1. With fixed values the float filter follows a double-precision filter of
+//    the same form, and above 1 kHz also juce::IIRFilter with makeLowPass.
+// 2. Entering: from a direct form I's history the filter continues it.
+// 3. Leaving: the biquad made from g and k is makeLowPass's, and a direct form
+//    I with the filter's history continues the filter.
+// 4. Abrupt jumps of the cutoff at a high resonance (a square LFO of 16 / 50 Hz
+//    over +-4 octaves, fast sweeps near 20 Hz) stay bounded.
+// 5. Without input the state never grows, whatever the sequence of values: in
+//    the voice's pattern (a value every 16 samples, the average of two
+//    neighbours' g and k at the 8th sample in between) and in random order.
+#include <JuceHeader.h>
+#include "LfoFilter.h"
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+using rdh::synth::LfoSvf;
+
+static int checks = 0, failures = 0;
+#define CHECK(cond, ...) do { ++checks; if (! (cond)) { ++failures; std::printf ("FAIL %s:%d: ", __FILE__, __LINE__); std::printf (__VA_ARGS__); std::printf ("\n"); } } while (0)
+
+namespace
+{
+const double pi = juce::MathConstants<double>::pi;
+
+struct SvfD   // the same form in double precision
+{
+    double ic1 = 0.0, ic2 = 0.0;
+    double process (double g, double k, double x)
+    {
+        const double a1 = 1.0 / (1.0 + g * (g + k)), a2 = g * a1, a3 = g * a2;
+        const double v3 = x - ic2, v1 = a1 * ic1 + a2 * v3, v2 = ic2 + a2 * ic1 + a3 * v3;
+        ic1 = 2.0 * v1 - ic1;
+        ic2 = 2.0 * v2 - ic2;
+        return v2;
+    }
+};
+
+void makeLowPassD (double sr, double f, double q, double c[5])   // JUCE's formula, in double
+{
+    const double n = 1.0 / std::tan (pi * f / sr), n2 = n * n, c1 = 1.0 / (1.0 + n / q + n2);
+    c[0] = c1; c[1] = 2.0 * c1; c[2] = c1; c[3] = 2.0 * c1 * (1.0 - n2); c[4] = c1 * (1.0 - n / q + n2);
+}
+}
+
+int main()
+{
+    std::mt19937 rng (20261211);
+    auto uni = [&] (double a, double b) { return std::uniform_real_distribution<double> (a, b) (rng); };
+    const double rates[] = { 44100.0, 96000.0, 192000.0 };
+
+    // ---- 1. fixed values ----------------------------------------------------
+    {
+        double worstD = 0.0, worstJ = 0.0;
+        for (const double sr : rates)
+            for (int t = 0; t < 60; ++t)
+            {
+                const double f = std::exp (uni (std::log (20.0), std::log (0.49 * sr))), q = std::exp (uni (std::log (0.1), std::log (10.0)));
+                const auto c = LfoSvf::fromFQ (f, q, sr);
+                LfoSvf s; SvfD d;
+                juce::IIRFilter j; j.setCoefficients (juce::IIRCoefficients::makeLowPass (sr, f, q));
+                double peak = 0.0, errD = 0.0, errJ = 0.0;
+                for (int i = 0; i < 4096; ++i)
+                {
+                    const float x = (float) uni (-1.0, 1.0);
+                    const double ref = d.process (c.g, c.k, x);
+                    const float y = s.process (c, x);
+                    const float yj = j.processSingleSampleRaw (x);
+                    peak = std::max (peak, std::abs (ref));
+                    errD = std::max (errD, std::abs (y - ref));
+                    errJ = std::max (errJ, (double) std::abs (y - yj));
+                }
+                worstD = std::max (worstD, errD / peak);
+                if (f >= 1000.0)
+                    worstJ = std::max (worstJ, errJ / peak);
+            }
+        CHECK (worstD <= 5.0e-4, "fixed values: float vs double %.3g (limit 5e-4)", worstD);
+        CHECK (worstJ <= 1.0e-3, "fixed values above 1 kHz: vs juce::IIRFilter %.3g (limit 1e-3)", worstJ);
+        std::printf ("1. fixed values: %.3g of the peak (double), %.3g (JUCE, >= 1 kHz)\n", worstD, worstJ);
+    }
+
+    // ---- 2. entering from a direct form I's history --------------------------
+    // ---- 3. leaving to a direct form I ----------------------------------------
+    {
+        double worstIn = 0.0, worstOut = 0.0, worstCoef = 0.0;
+        for (const double sr : rates)
+            for (int t = 0; t < 60; ++t)
+            {
+                const double f = std::exp (uni (std::log (20.0), std::log (0.49 * sr))), q = std::exp (uni (std::log (0.1), std::log (10.0)));
+                const auto c = LfoSvf::fromFQ (f, q, sr);
+                double b[5], m[5];
+                LfoSvf::biquad (c, b);
+                makeLowPassD (sr, f, q, m);
+                for (int i = 0; i < 5; ++i)
+                    worstCoef = std::max (worstCoef, std::abs (b[i] - m[i]) / std::max (std::abs (m[i]), 1.0));
+                std::vector<double> x (310);
+                for (auto& v : x) v = (double) (float) uni (-1.0, 1.0);
+                // 2: a double direct form I, its history rounded to float, then the float filter
+                double x1 = 0, x2 = 0, y1 = 0, y2 = 0, peak = 0.0;
+                for (int i = 0; i < 300; ++i)
+                {
+                    const double y = m[0] * x[(size_t) i] + m[1] * x1 + m[2] * x2 - m[3] * y1 - m[4] * y2;
+                    x2 = x1; x1 = x[(size_t) i]; y2 = y1; y1 = y; peak = std::max (peak, std::abs (y));
+                }
+                LfoSvf s;
+                s.setFromHistory (c, (float) x1, (float) x2, (float) y1, (float) y2);
+                for (int i = 300; i < 302; ++i)
+                {
+                    const double y = m[0] * x[(size_t) i] + m[1] * x1 + m[2] * x2 - m[3] * y1 - m[4] * y2;
+                    x2 = x1; x1 = x[(size_t) i]; y2 = y1; y1 = y;
+                    worstIn = std::max (worstIn, std::abs (s.process (c, (float) x[(size_t) i]) - y) / std::max (peak, 1.0e-9));
+                }
+                // 3: the float filter (its history kept), then a double direct form I from that history
+                LfoSvf r; SvfD d;
+                double hx1 = 0, hx2 = 0, hy1 = 0, hy2 = 0, pk = 0.0;
+                for (int i = 0; i < 300; ++i)
+                {
+                    const float y = r.process (c, (float) x[(size_t) i]);
+                    hx2 = hx1; hx1 = x[(size_t) i]; hy2 = hy1; hy1 = y; pk = std::max (pk, (double) std::abs (y));
+                }
+                d.ic1 = r.ic1; d.ic2 = r.ic2;
+                for (int i = 300; i < 302; ++i)
+                {
+                    const double y = m[0] * x[(size_t) i] + m[1] * hx1 + m[2] * hx2 - m[3] * hy1 - m[4] * hy2;
+                    hx2 = hx1; hx1 = x[(size_t) i]; hy2 = hy1; hy1 = y;
+                    worstOut = std::max (worstOut, std::abs (d.process (c.g, c.k, x[(size_t) i]) - y) / std::max (pk, 1.0e-9));
+                }
+            }
+        CHECK (worstCoef <= 1.0e-12, "biquad from g, k vs makeLowPass: %.3g (limit 1e-12 x max (|c|, 1))", worstCoef);
+        CHECK (worstIn <= 1.0e-5, "entering: %.3g of the peak (limit 1e-5)", worstIn);
+        CHECK (worstOut <= 1.0e-5, "leaving: %.3g of the peak (limit 1e-5)", worstOut);
+        std::printf ("2. entering %.3g, 3. leaving %.3g, biquad %.3g\n", worstIn, worstOut, worstCoef);
+    }
+
+    // ---- 4. abrupt jumps at a high resonance ------------------------------------
+    {
+        struct Case { const char* name; double f0, q, rate; int wave; };   // wave: 0 sine, 1 triangle, 3 square
+        const Case cases[] = { { "square 16 Hz, cutoff 2000, Q 10", 2000.0, 10.0, 16.0, 3 }, { "square 50 Hz, cutoff 2000, Q 5", 2000.0, 5.0, 50.0, 3 },
+                               { "sine 50 Hz, cutoff 20, Q 10", 20.0, 10.0, 50.0, 0 }, { "triangle 50 Hz, cutoff 20, Q 5", 20.0, 5.0, 50.0, 1 },
+                               { "square 50 Hz, cutoff 100, Q 10", 100.0, 10.0, 50.0, 3 } };
+        const double sr = 44100.0;
+        for (const auto& cs : cases)
+        {
+            LfoSvf s; LfoSvf::Coeffs c {};
+            bool finite = true; double peak = 0.0;
+            for (int i = 0; i < (int) (2.0 * sr); ++i)
+            {
+                if (i % 16 == 0)
+                {
+                    const double ph = std::fmod (cs.rate * i / sr, 1.0);
+                    const double v = cs.wave == 3 ? (ph < 0.5 ? 1.0 : -1.0) : cs.wave == 0 ? std::sin (2.0 * pi * ph) : (ph < 0.5 ? 4.0 * ph - 1.0 : 3.0 - 4.0 * ph);
+                    c = LfoSvf::fromFQ (juce::jlimit (20.0, 0.49 * sr, cs.f0 * std::exp2 (4.0 * v)), cs.q, sr);
+                }
+                const float x = (float) (0.3 * (2.0 * std::fmod (110.0 * i / sr, 1.0) - 1.0));
+                const float y = s.process (c, x);
+                finite = finite && std::isfinite (y);
+                peak = std::max (peak, (double) std::abs (y));
+            }
+            const double db = 20.0 * std::log10 (peak + 1.0e-15);
+            CHECK (finite && db <= 12.0, "%s: finite %d, peak %.1f dBFS (limit +12)", cs.name, (int) finite, db);
+        }
+        std::printf ("4. abrupt jumps: %d cases\n", (int) (sizeof (cases) / sizeof (cases[0])));
+    }
+
+    // ---- 5. without input the state never grows ----------------------------------
+    {
+        const double gLo = std::tan (pi * 20.0 / 192000.0), gHi = std::tan (pi * 0.49);
+        auto randomGK = [&] { return LfoSvf::fromGK (std::exp (uni (std::log (gLo), std::log (gHi))), std::exp (uni (std::log (0.1), std::log (10.0)))); };
+        double worst = 0.0;
+        for (int t = 0; t < 120; ++t)
+        {
+            LfoSvf s;
+            s.ic1 = (float) uni (-1.0, 1.0); s.ic2 = (float) uni (-1.0, 1.0);
+            const double n0 = std::hypot ((double) s.ic1, (double) s.ic2);
+            const bool voicePattern = (t % 2) == 0;
+            auto cur = randomGK(), next = randomGK();
+            for (int i = 0; i < 10000; ++i)
+            {
+                if (voicePattern && i % 16 == 0 && i > 0)
+                {
+                    cur = next;
+                    next = randomGK();
+                }
+                const auto c = ! voicePattern ? randomGK()
+                             : (i % 16) < 8   ? cur
+                                              : LfoSvf::fromGK (0.5 * (cur.g + next.g), 0.5 * (cur.k + next.k));
+                s.process (c, 0.0f);
+                worst = std::max (worst, std::hypot ((double) s.ic1, (double) s.ic2) / n0);
+            }
+        }
+        CHECK (worst <= 1.0 + 1.0e-6, "zero input: the state grew to %.9g of its start (limit 1 + 1e-6)", worst);
+        std::printf ("5. zero input: largest state norm %.9g of the start\n", worst);
+    }
+
+    std::printf ("%d checks, %d failures\n", checks, failures);
+    return failures == 0 ? 0 : 1;
+}

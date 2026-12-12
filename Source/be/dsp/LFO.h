@@ -3,11 +3,14 @@
     LFO.h
     Rd-H Synth — instance-level LFO (modulation system).
 
-    Owned by RdhSynthAudioProcessor (NOT per-voice): evaluation is block-rate
-    (block-rate by design) — advanceBlock() returns the value at the block start and
-    steps the phase by the whole block. Audible stair-stepping above ~15 Hz is
-    a documented trade-off of the block-rate design; audible destinations
-    are additionally smoothed at the consumer.
+    Owned by RdhSynthAudioProcessor (NOT per-voice): advanceBlock() returns the
+    value at the block start and steps the phase by the whole block; the Mod
+    Matrix reads it once per block. While a live slot with this LFO as its
+    source moves the filter cutoff or resonance (depth not 0), the voices also
+    compute it at every 16th sample of the running position from the state at
+    the block start (the getters and waveValue below; LfoFilter.h), so the
+    filter follows it without block steps. Other destinations (pitch, volume,
+    FM levels and ratios) take the block-start value.
 
     S&H uses xorshift128+ with a per-instance seed (multi-instance safety,
     same scheme as NoiseGenerator). Sync division mapping is done by the caller (processor),
@@ -53,6 +56,34 @@ public:
     // (all voices idle). Chord/legato noteOns while ringing do NOT reset.
     void resetPhase() { phase = 0.0; }
 
+    // The state at the block start (read before advanceBlock): a voice moving
+    // the filter computes the LFO at any sample of the block from these.
+    double getPhase() const noexcept       { return phase; }
+    double getPhaseOffset() const noexcept { return phaseOffset01; }
+    double getSampleRate() const noexcept  { return sampleRate; }
+    int    getWave() const noexcept        { return wave; }
+    float  getDepth() const noexcept       { return depth; }
+    float  getHold() const noexcept        { return shValue; }
+
+    // The waveform at phase p (0..1); Sample & Hold returns its held value.
+    static float waveValue (int w, double p, float hold) noexcept
+    {
+        switch (w)
+        {
+            case Sine:       return (float) std::sin (juce::MathConstants<double>::twoPi * p);
+            case Tri:        return (float) (p < 0.5 ? 4.0 * p - 1.0 : 3.0 - 4.0 * p);
+            case Saw:        return (float) (2.0 * p - 1.0);
+            case Square:     return p < 0.5 ? 1.0f : -1.0f;
+            case SampleHold: return hold;
+            default:         return 0.0f;
+        }
+    }
+
+    static double wrap01 (double p) noexcept
+    {
+        return p - std::floor (p);
+    }
+
     // Advance by one block; returns the block-start value × depth (−1..+1).
     float advanceBlock (int numSamples, double hz) noexcept
     {
@@ -69,23 +100,7 @@ public:
     }
 
 private:
-    static double wrap01 (double p) noexcept
-    {
-        return p - std::floor (p);
-    }
-
-    float valueAt (double p) const noexcept
-    {
-        switch (wave)
-        {
-            case Sine:       return (float) std::sin (juce::MathConstants<double>::twoPi * p);
-            case Tri:        return (float) (p < 0.5 ? 4.0 * p - 1.0 : 3.0 - 4.0 * p);
-            case Saw:        return (float) (2.0 * p - 1.0);
-            case Square:     return p < 0.5 ? 1.0f : -1.0f;
-            case SampleHold: return shValue;
-            default:         return 0.0f;
-        }
-    }
+    float valueAt (double p) const noexcept { return waveValue (wave, p, shValue); }
 
     // xorshift128+ (same generator family as NoiseGenerator, per-instance).
     uint64_t nextRaw() noexcept

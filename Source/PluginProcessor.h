@@ -177,6 +177,14 @@ public:
     // parameters and the note-offs in it; traceRelease returns and clears them.
     void setReleaseTraceForTesting (bool on) noexcept;
     juce::String traceRelease();
+
+    // Renderer diagnostics: an LFO on the filter. Each block's inputs that
+    // decide it ("LFB ...": the LFOs before they advance, every slot, the
+    // instance sources, the filter parameters), then each voice's entries and
+    // exits ("LFE ..."), joins at a block boundary ("LFC ...") and values at
+    // each coefficient update ("LFG ..."); traceLfoFilter returns and clears them.
+    void setLfoTraceForTesting (bool on) noexcept;
+    juce::String traceLfoFilter();
     // Every voice's settings: waveforms, amp envelope, filter coefficients, FM.
     juce::StringArray describeVoiceSettings() const;
     // Deterministic noise (renderer): voice i gets seed + i.
@@ -312,6 +320,9 @@ private:
    #if RDH_TEST_HOOKS
     bool                releaseTraceOn = false;
     juce::String        releaseTrace;
+    bool                lfoTraceOn = false;
+    juce::String        lfoTrace;
+    double              lfoTraceHz[2] = {};
     bool                presetSwitchGainOff = false;
     std::vector<float>* presetSwitchGainLog = nullptr;
     struct SwitchTrace { SwitchState state = SwitchState::Normal; int fadePos = 0; std::uint32_t g1 = 0, g2 = 0;
@@ -397,6 +408,8 @@ private:
     LegacyFilterMove legacyMove;
     std::int64_t     runPos = 0;
     VoiceBlockContext voiceCtx;   // read by every voice (set once per block)
+    rdh::synth::LfoFilterContext lfoCtx;   // an LFO on the filter in this block (voiceCtx.lfo)
+    bool lfoCtxWasActive = false;
 
     void pushSamplesToSpectrumFifo (const float* data, int numSamples) noexcept;
 
