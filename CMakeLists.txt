@@ -154,6 +154,22 @@ target_link_libraries(RdhEnvelopeTest
 )
 
 # ==============================================================================
+# Unit test for the low-pass of an LFO on the filter (rdh::synth::LfoSvf)
+# ==============================================================================
+juce_add_console_app(RdhLfoFilterTest PRODUCT_NAME "RdhLfoFilterTest")
+juce_generate_juce_header(RdhLfoFilterTest)
+target_sources(RdhLfoFilterTest PRIVATE render/LfoFilterTest.cpp)
+target_include_directories(RdhLfoFilterTest PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/Source/be/dsp)
+target_compile_definitions(RdhLfoFilterTest PRIVATE JUCE_STANDALONE_APPLICATION=1)
+target_link_libraries(RdhLfoFilterTest
+    PRIVATE
+        juce::juce_audio_basics
+    PUBLIC
+        juce::juce_recommended_config_flags
+        juce::juce_recommended_warning_flags
+)
+
+# ==============================================================================
 # Unit test for the CPU auto reduce logic (plain C++17, no JUCE)
 # ==============================================================================
 add_executable(RdhAutoReduceTest render/AutoReduceTest.cpp)

@@ -518,11 +518,11 @@ private:
 
 public:
     // Returns one audio-rate output sample (oversampled internally).
-    // Copy 1 is the same code for the voice's parameter-move loop: a separate
-    // instance, so that copy 0 (and its slow path) keep the voice's normal loop
-    // as their only caller. Link-time-optimised builds inline them into that
-    // loop only then; with two callers they stayed out of line (about +12%
-    // instructions for an oscillator-only sound).
+    // Copies 1 and 2 are the same code for the voice's parameter-move loop and
+    // its LFO-path loop: separate instances, so that each copy (and its slow
+    // path) keeps one loop as its only caller. Link-time-optimised builds
+    // inline them into that loop only then; with two callers they stayed out
+    // of line (about +12% instructions for an oscillator-only sound).
     template <int Copy = 0>
     float processSample() noexcept
     {

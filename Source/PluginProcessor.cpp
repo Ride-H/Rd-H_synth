@@ -553,8 +553,12 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     legacyMove.target = coeffs;
     for (auto* v : voiceCache) // no dynamic_cast
     {
+        // A sounding voice on the LFO path keeps the coefficients it uses: the
+        // next block re-anchors its move from them.
+        const bool keep = v->isOnLfoPath() && v->isVoiceActive();
         v->finishRampsKeepingState();   // the synthesiser does not reach the voices at an unchanged rate
-        v->setFilterCoefficients (coeffs);
+        if (! keep)
+            v->setFilterCoefficients (coeffs);
     }
 
     arSampleRate = sampleRate;
@@ -1011,6 +1015,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     float ratioFactor[numOps] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     bool  voiceFilterPath = fenvOn;
     noteCtx.active = false;
+    lfoCtx.active  = false;
 
     if (slotActive)
     {
@@ -1021,6 +1026,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
                     bpm = *b;
 
         rdh::synth::ModSources src;
+        rdh::synth::LfoFilterContext::Lfo lfoNow[2];   // before advancing (an LFO on the filter)
         for (int i = 0; i < 2; ++i)
         {
             const float rate = P.lfo[i][0];
@@ -1036,6 +1042,11 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
                     (int) (lfoRateParam[i]->convertTo0to1 (rate) * 8.0f));
                 hz = bpm / (240.0 * bars[idx]); // 1 bar (4/4) = 240/bpm seconds
             }
+            lfoNow[i] = { lfo[i].getPhase(), hz / lfo[i].getSampleRate(), lfo[i].getPhaseOffset(),
+                          lfo[i].getWave(), lfo[i].getDepth(), lfo[i].getHold() };
+           #if RDH_TEST_HOOKS
+            lfoTraceHz[i] = hz;
+           #endif
             const float v = lfo[i].advanceBlock (buffer.getNumSamples(), hz);
             (i == 0 ? src.lfo1 : src.lfo2) = v;
         }
@@ -1084,7 +1095,77 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             }
             voiceFilterPath = voiceFilterPath || mod.filterActive;
         }
+
+        // An LFO on the filter: a live slot with source LFO 1 / 2 on Cutoff or
+        // Reso whose LFO's depth is not 0. The voices then evaluate the filter
+        // part at every 16th sample of the running position from this context.
+        {
+            using M = rdh::synth::ModMatrix;
+            auto& c = lfoCtx;
+            c.numTerms = 0;
+            bool used[2] = { false, false };
+            bool moving  = false;
+            for (const auto& s : modMatrix.slots)
+            {
+                if (! M::isLive (s) || M::isNoteSource (s.source) || (s.dest != M::DstCutoff && s.dest != M::DstReso))
+                    continue;
+                auto& tm  = c.terms[c.numTerms++];
+                tm.dest   = s.dest;
+                tm.curve  = s.curve;
+                tm.amount = s.amount;
+                tm.lfo    = s.source == M::SrcLFO1 ? 0 : (s.source == M::SrcLFO2 ? 1 : -1);
+                tm.value  = 0.0f;
+                if (tm.lfo >= 0)
+                {
+                    used[tm.lfo] = true;
+                    moving = moving || ! juce::exactlyEqual (lfoNow[tm.lfo].depth, 0.0f);
+                }
+                else
+                {
+                    tm.value = M::applyCurve (M::sourceValue (src, s.source), s.curve);
+                }
+            }
+            c.active = moving;
+            if (moving)
+            {
+                for (int i = 0; i < 2; ++i)
+                {
+                    c.lfo[i] = used[i] ? lfoNow[i] : rdh::synth::LfoFilterContext::Lfo {};
+                    c.lfo[i].phase = lfoNow[i].phase;   // both LFOs: a join evaluates the old terms on them
+                    c.lfo[i].inc   = lfoNow[i].inc;
+                }
+                c.notePath  = noteCtx.active;
+                c.start     = runPos;
+                c.grid      = (runPos + 15) & ~(std::int64_t) 15;
+                c.cutoff    = cutoff;
+                c.resonance = resonance;
+                c.cutoffMax = (float) (cachedSampleRate * 0.49);
+            }
+        }
+       #if RDH_TEST_HOOKS
+        if (lfoTraceOn)
+        {
+            // Every value with the digits that give it back exactly (float 9, double 17).
+            auto g = [] (double x, int digits) { char buf[40]; std::snprintf (buf, sizeof (buf), "%.*g", digits, x); return juce::String (buf); };
+            lfoTrace << "LFB pos=" << juce::String ((juce::int64) runPos) << " n=" << buffer.getNumSamples()
+                     << " active=" << (lfoCtx.active ? 1 : 0) << " np=" << (noteCtx.active ? 1 : 0);
+            for (int i = 0; i < 2; ++i)
+                lfoTrace << " l" << i << "=" << g (lfoNow[i].depth, 9) << "," << g (lfoTraceHz[i], 17) << ","
+                         << lfoNow[i].wave << "," << g (lfoNow[i].offset, 17) << "," << g (lfoNow[i].phase, 17) << ","
+                         << g (lfoNow[i].inc, 17) << "," << g (lfoNow[i].hold, 9);
+            lfoTrace << " src=" << g (src.velocity, 9) << "," << g (src.aftertouch, 9) << "," << g (src.modWheel, 9)
+                     << " cut=" << g (cutoff, 9) << " res=" << g (resonance, 9) << " sr=" << g (cachedSampleRate, 17)
+                     << " slots=";
+            for (const auto& s : modMatrix.slots)
+                lfoTrace << s.source << ":" << s.dest << ":" << g (s.amount, 9) << ":" << s.curve << ":" << (s.enable ? 1 : 0) << ";";
+            lfoTrace << "\n";
+        }
+       #endif
     }
+   #if RDH_TEST_HOOKS
+    else if (lfoTraceOn)
+        lfoTrace << "LFB pos=" << juce::String ((juce::int64) runPos) << " n=" << buffer.getNumSamples() << " active=0 np=0 slots=\n";
+   #endif
     cutoffEff = juce::jlimit (20.0f, (float) (cachedSampleRate * 0.49), cutoffEff);
 
     // Transition guard: when the per-64 voice path releases the filter, force
@@ -1145,6 +1226,8 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     voiceCtx.pos          = runPos;
     voiceCtx.legacy       = voiceFilterPath ? nullptr : &legacyMove;
     voiceCtx.legacyMoving = ! voiceFilterPath && legacyMove.active();
+    voiceCtx.lfo          = lfoCtx.active ? &lfoCtx : nullptr;
+    const bool lfoFilterBlock = lfoCtx.active || lfoCtxWasActive;   // the voices enter, join or leave
     // A sustain change (amp or filter envelope) is checked once here; only
     // then do the voices look for a correction.
     const bool ampSustainChanged  = prevP != nullptr && ! juce::exactlyEqual (prevP->adsr.sustain, adsrParams.sustain);
@@ -1211,10 +1294,13 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             v->applyNoteMatrix (voiceFilterPath);
         else
             v->noteMatrixOff();
+        if (lfoFilterBlock)   // before the move below (it re-anchors from what this does)
+            v->lfoFilterBlock();
         if (voiceFilterMove)
             v->beginVoiceFilterMove (cutoffParamChanged || enteringVoicePath, egStarts);
     }
     modWasActive = modActive;
+    lfoCtxWasActive = lfoCtx.active;
 
     if (switchedAtZero)   // the output is 0: finish an algorithm-set switch, clear the filter state
         for (auto* v : voiceCache)
@@ -1222,6 +1308,8 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             v->settleFMAlgorithmSetSwitch();
             v->resetFilterState();
             v->endRamps();
+            if (lfoCtx.active)
+                v->restartLfoFilter();
         }
 
     // Volume: a change while voices sound (judged before this block's MIDI)
@@ -1241,6 +1329,12 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
    #endif
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
     arActiveVoices.store (synth.countSoundingVoices(), std::memory_order_relaxed);
+   #if RDH_TEST_HOOKS
+    if (lfoTraceOn)   // each voice at the block end: sounding, on the LFO path
+        for (size_t i = 0; i < voiceCache.size(); ++i)
+            lfoTrace << "LFV v=" << (int) i << " act=" << (voiceCache[i]->isVoiceActive() ? 1 : 0)
+                     << " on=" << (voiceCache[i]->isOnLfoPath() ? 1 : 0) << "\n";
+   #endif
     // The legacy move advances on this block's multiples of 16 of the running
     // position, as the voices' copies did.
     if (legacyMove.active())
@@ -1592,6 +1686,20 @@ void RdhSynthAudioProcessor::setPresetSwitchGainOffForTesting (bool off) noexcep
 void RdhSynthAudioProcessor::setPresetSwitchGainLogForTesting (std::vector<float>* log) noexcept { presetSwitchGainLog = log; }
 
 void RdhSynthAudioProcessor::setReleaseTraceForTesting (bool on) noexcept { releaseTraceOn = on; }
+
+void RdhSynthAudioProcessor::setLfoTraceForTesting (bool on) noexcept
+{
+    lfoTraceOn = on;
+    for (size_t i = 0; i < voiceCache.size(); ++i)
+        voiceCache[i]->setLfoTraceSink (on ? &lfoTrace : nullptr, (int) i);
+}
+
+juce::String RdhSynthAudioProcessor::traceLfoFilter()
+{
+    juce::String s;
+    std::swap (s, lfoTrace);
+    return s;
+}
 
 juce::String RdhSynthAudioProcessor::traceRelease()
 {

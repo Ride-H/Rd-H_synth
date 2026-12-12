@@ -70,6 +70,11 @@ jobs:
           cmake --build build-ci --target RdhEnvelopeTest --parallel 3
           ./build-ci/RdhEnvelopeTest_artefacts/Release/RdhEnvelopeTest
 
+      - name: LFO filter unit test (bounded under fast changes, same response as the biquad)
+        run: |
+          cmake --build build-ci --target RdhLfoFilterTest --parallel 3
+          ./build-ci/RdhLfoFilterTest_artefacts/Release/RdhLfoFilterTest
+
       - name: CPU auto reduce unit and engine tests
         run: |
           cmake --build build-ci --target RdhAutoReduceTest RdhEngineTest --parallel 3
@@ -99,6 +104,9 @@ jobs:
       - name: Verify envelope releases (note-off before the sustain stage)
         run: python3 test_presets/verify_release.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
+      - name: Verify an LFO on the filter (no zipper noise)
+        run: python3 test_presets/verify_lfo_filter.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
       - name: Plugin code has no test entry points
         # nm writes to files so that a failing nm stops the step; each file must
         # show a symbol known to be there before its absence check means anything.
@@ -110,7 +118,7 @@ jobs:
           for s in setSimulatedLoadForTesting setMpeForceSegments traceMpe writeLog \
                    setPresetSwitchGainOffForTesting setPresetSwitchGainLogForTesting tracePresetSwitch \
                    describeVoiceSettings seedNoiseForTesting traceRamps \
-                   traceRelease setReleaseTraceForTesting; do
+                   traceRelease setReleaseTraceForTesting traceLfoFilter setLfoTraceForTesting; do
             grep -q "$s" render.syms || { echo "renderer symbols not readable ($s)"; exit 1; }
             if grep -q "$s" plugin.syms; then
               echo "test entry point $s found in the plugin code"; exit 1

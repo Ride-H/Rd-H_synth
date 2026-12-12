@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""
+LFO でカットオフ・レゾナンスを動かしても段差の音（ザラつき）が出ないことを検証する。
+
+    python3 test_presets/verify_lfo_filter.py <RdhRender のパス>
+
+サイン波の和音（ノート 33〜45、55〜110 Hz・1〜8 kHz に自分の成分を持たない）を鳴らし、Mod Matrix のスロット 1 で
+LFO 1（サイン）をカットオフかレゾナンスに掛ける。float32 の生出力の 0.3〜1.3 s を 1〜8 kHz に帯域制限（2 次バター
+ワースの帯域通過を前後に掛ける）し、その最大を測る。標準ライブラリのみで動く。
+
+  1. LFO → カットオフ 量 1.0（±4 オクターブ）・8 Hz と、量 0.5・2 Hz（カットオフ 2000・Q 0.707）を、ブロック 64 と
+     512 で描き、帯域の最大が -60 dBFS 以下であること（LFO を 16 サンプルごとに計算し、フィルターの係数をその点ごとに
+     作るので、ブロックの長さに依らない）。
+  2. LFO → レゾナンス 量 0.2・2 Hz で、帯域の最大が -60 dBFS 以下であること。
+  3. LFO を使わない同じ和音の帯域の最大が -85 dBFS 以下であること（測り方の床）。
+  4. 矩形の LFO で、カットオフを大きく（量 1.0）高いレゾナンスで動かしても出力が有界であること: 16 Hz・Q 10 と
+     50 Hz・Q 5（カットオフ 2000）を、ブロック 512 と 64 で描き、有限で、0.8〜1.3 s のピークが 0.3〜0.8 s のピーク
+     + 6 dB 以下（増え続けない）、ピークが +12 dBFS 以下（以前のビルドは +7.6〜+8.6 dBFS）。
+  どの描画も、0.3〜1.3 s の出力のピークが -20 dBFS 以上であること（音が出ている）。1 と 2 の描画は、同じブロックの長さの
+  LFO を使わない描画との差の最大が下限以上であること（LFO が効く深さ。量 1.0・8 Hz は -10 dBFS、量 0.5・2 Hz は
+  -25 dBFS、レゾナンスは -18.5 dBFS。深さを半分にすると 9〜14 dB 下がって落ちる）。
+"""
+import array
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+HERE = os.path.dirname(os.path.abspath(__file__))
+SR = 44100
+SECS = 1.4
+CHORD = [33, 35, 36, 38, 40, 41, 43, 45]
+# scipy.signal.butter(2, [1000, 8000], 'bandpass', fs=44100, output='sos'), computed once
+SOS = [(0.1434934668551738, 0.2869869337103476, 0.1434934668551738, -0.6409311658571, 0.3077913683340451),
+       (1.0, -2.0, 1.0, -1.8053559445629206, 0.82755592038548)]
+BASE = {"waveType": 0, "waveType2": 0, "waveType3": 0, "osc2Enable": 0, "osc3Enable": 0, "unisonVoices": 1, "unisonDetune": 0.0,
+        "attack": 0.005, "decay": 0.05, "sustain": 1.0, "release": 0.2, "filterCutoff": 2000.0, "filterResonance": 0.707,
+        "fm_enable": 0, "noise_enable": 0, "volume": 0.9, "pitchEnvAmount": 0.0, "filter_env_amount": 0.0}
+
+
+def lfo(rate, amount, dest=1):
+    return {"mod_slot1_enable": 1, "mod_slot1_source": 0, "mod_slot1_dest": dest, "mod_slot1_amount": amount, "mod_slot1_curve": 0,
+            "lfo1_rate": rate, "lfo1_depth": 1.0, "lfo1_wave": 0, "lfo1_phase": 0.0}
+
+
+def write_preset(path, overrides):
+    with open(os.path.join(HERE, "test-white.rdhs"), encoding="utf-8") as f:
+        xml = f.read()
+    for pid, value in overrides.items():
+        pat = r'<PARAM id="%s" value="[^"]*"/>' % pid
+        new = '<PARAM id="%s" value="%s"/>' % (pid, value)
+        xml = re.sub(pat, new, xml) if re.search(pat, xml) else xml.replace("</Parameters>", "  %s\n</Parameters>" % new)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(xml)
+
+
+def render(r, work, overrides, block):
+    preset = os.path.join(work, "p.rdhs")
+    write_preset(preset, dict(BASE, **overrides))
+    raw = os.path.join(work, "out.f32")
+    cmd = [r, preset, os.devnull, "--secs", str(SECS), "--sr", str(SR), "--block", str(block), "--raw-f32", raw]
+    for k in CHORD:
+        cmd += ["--midi2", "@0", "1", "noteon", str(k), "100"]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        print("  renderer failed: " + p.stderr.strip()[-300:], flush=True)
+    data = array.array("f")
+    if p.returncode == 0 and os.path.exists(raw):
+        with open(raw, "rb") as f:
+            data.frombytes(f.read())
+    if os.path.exists(raw):
+        os.remove(raw)
+    return list(data[0::2]), p.returncode
+
+
+def biquad(x, s):
+    b0, b1, b2, a1, a2 = s
+    y, x1, x2, y1, y2 = [], 0.0, 0.0, 0.0, 0.0
+    for v in x:
+        o = b0 * v + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2, x1, y2, y1 = x1, v, y1, o
+        y.append(o)
+    return y
+
+
+def band(x):
+    for s in SOS:
+        x = biquad(x, s)
+    x = x[::-1]
+    for s in SOS:
+        x = biquad(x, s)
+    return x[::-1]
+
+
+def db(v):
+    return 20 * math.log10(v + 1e-15)
+
+
+def measure(r, work, overrides, block):
+    """(samples 0.3-1.3 s, 1-8 kHz band peak in dBFS) or None."""
+    x, code = render(r, work, overrides, block)
+    if code != 0 or len(x) != int(SECS * SR) or not all(math.isfinite(v) for v in x):
+        return None
+    a, z = int(0.3 * SR), int(1.3 * SR)
+    return x[a:z], db(max(abs(v) for v in band(x)[a:z]))
+
+
+def main():
+    if len(sys.argv) != 2:
+        sys.exit(__doc__)
+    r = sys.argv[1]
+    fails = []
+
+    def check(m, limit, msg, plain=None, depth=-40.0):
+        if m is None:
+            ok, text = False, "render failed"
+        else:
+            x, level = m
+            peak = db(max(abs(v) for v in x))
+            ok = level <= limit and peak >= -20.0
+            text = "%.1f dBFS (limit %.0f), output peak %.1f dBFS" % (level, limit, peak)
+            if plain is not None:
+                diff = db(max(abs(p - q) for p, q in zip(x, plain[0]))) if plain else -300.0
+                ok = ok and diff >= depth
+                text += ", difference from no LFO %.1f dBFS (lower limit %.1f)" % (diff, depth)
+        print(("  ok   " if ok else "  FAIL ") + "%s: %s" % (msg, text), flush=True)
+        if not ok:
+            fails.append(msg)
+
+    with tempfile.TemporaryDirectory(prefix="verify_lfo_filter_") as work:
+        plain = {b: measure(r, work, {}, b) for b in (64, 256, 512)}
+        print("== 1. LFO 1 (sine) -> cutoff, cutoff 2000, Q 0.707 (1-8 kHz band peak over 0.3-1.3 s)")
+        for rate, amount, depth in ((8.0, 1.0, -10.0), (2.0, 0.5, -25.0)):
+            for block in (64, 512):
+                check(measure(r, work, lfo(rate, amount), block), -60.0, "amount %.1f, %.0f Hz, block %d" % (amount, rate, block),
+                      plain[block] or (), depth)
+        print("== 2. LFO 1 (sine) -> resonance")
+        check(measure(r, work, lfo(2.0, 0.2, dest=2), 256), -60.0, "amount 0.2, 2 Hz, block 256", plain[256] or (), -18.5)
+        print("== 3. the same chord without the LFO (floor of the measurement)")
+        check(plain[256], -85.0, "no LFO, block 256")
+        print("== 4. square LFO -> cutoff 1.0, high resonance (the output stays bounded)")
+        for rate, q in ((16.0, 10.0), (50.0, 5.0)):
+            for block in (512, 64):
+                ov = dict(lfo(rate, 1.0)); ov.update(lfo1_wave=3, filterResonance=q)
+                x, code = render(r, work, ov, block)
+                name = "square %.0f Hz, Q %.0f, block %d" % (rate, q, block)
+                if code != 0 or len(x) != int(SECS * SR) or not all(math.isfinite(v) for v in x):
+                    print("  FAIL %s: render failed or not finite" % name, flush=True)
+                    fails.append(name)
+                    continue
+                peak = db(max(abs(v) for v in x))
+                growth = db(max(abs(v) for v in x[int(0.8 * SR):int(1.3 * SR)])) - db(max(abs(v) for v in x[int(0.3 * SR):int(0.8 * SR)]))
+                loud = db(max(abs(v) for v in x[int(0.3 * SR):int(1.3 * SR)]))
+                ok = peak <= 12.0 and growth <= 6.0 and loud >= -20.0
+                print(("  ok   " if ok else "  FAIL ") + "%s: peak %.1f dBFS (limit +12), growth %+.1f dB (limit +6), output peak %.1f dBFS (lower limit -20)"
+                      % (name, peak, growth, loud), flush=True)
+                if not ok:
+                    fails.append(name)
+
+    print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()
