@@ -553,9 +553,10 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     legacyMove.target = coeffs;
     for (auto* v : voiceCache) // no dynamic_cast
     {
-        // A sounding voice on the LFO path keeps the coefficients it uses: the
-        // next block re-anchors its move from them.
-        const bool keep = v->isOnLfoPath() && v->isVoiceActive();
+        // A sounding voice whose filter an LFO or the filter envelope moves
+        // keeps the coefficients it uses: the next block re-anchors its move
+        // from them.
+        const bool keep = (v->isOnSvfPath() || v->isOnHeldStart()) && v->isVoiceActive();
         v->finishRampsKeepingState();   // the synthesiser does not reach the voices at an unchanged rate
         if (! keep)
             v->setFilterCoefficients (coeffs);
@@ -1168,7 +1169,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
    #endif
     cutoffEff = juce::jlimit (20.0f, (float) (cachedSampleRate * 0.49), cutoffEff);
 
-    // Transition guard: when the per-64 voice path releases the filter, force
+    // Transition guard: when the voice filter path releases the filter, force
     // one legacy coefficient resync so voices return to the parameter cutoff.
     const bool pathWas = filterPathWasActive;
     if (filterPathWasActive && ! voiceFilterPath)
@@ -1227,6 +1228,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     voiceCtx.legacy       = voiceFilterPath ? nullptr : &legacyMove;
     voiceCtx.legacyMoving = ! voiceFilterPath && legacyMove.active();
     voiceCtx.lfo          = lfoCtx.active ? &lfoCtx : nullptr;
+    voiceCtx.filterEnvOn  = fenvOn;
     const bool lfoFilterBlock = lfoCtx.active || lfoCtxWasActive;   // the voices enter, join or leave
     // A sustain change (amp or filter envelope) is checked once here; only
     // then do the voices look for a correction.
@@ -1237,6 +1239,9 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     if (releaseTraceOn)
         for (auto* v : voiceCache)
             v->snapshotReleaseStages();   // before this block's parameters (an envelope they stop is reported)
+    if (lfoTraceOn)   // what puts a voice on the filter envelope's path, and the instance's cutoff
+        lfoTrace << "LFP famt=" << juce::String::toDecimalStringWithSignificantFigures (fenvAmount, 9) << " path=" << (voiceFilterPath ? 1 : 0)
+                 << " zero=" << (switchedAtZero ? 1 : 0) << " cut=" << juce::String::toDecimalStringWithSignificantFigures (cutoffEff, 9) << "\n";
    #endif
     // Apply all params to voices — raw pointer loop, no dynamic_cast.
     for (auto* v : voiceCache)
@@ -1294,6 +1299,8 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             v->applyNoteMatrix (voiceFilterPath);
         else
             v->noteMatrixOff();
+        if (voiceFilterPath)   // before the two below: an LFO that stops leaves the voice to the envelope
+            v->filterEnvBlock (egStarts);
         if (lfoFilterBlock)   // before the move below (it re-anchors from what this does)
             v->lfoFilterBlock();
         if (voiceFilterMove)
@@ -1308,8 +1315,8 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             v->settleFMAlgorithmSetSwitch();
             v->resetFilterState();
             v->endRamps();
-            if (lfoCtx.active)
-                v->restartLfoFilter();
+            if (lfoCtx.active || fenvOn)
+                v->restartSvfFilter();
         }
 
     // Volume: a change while voices sound (judged before this block's MIDI)
@@ -1330,10 +1337,12 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     synth.renderNextBlock (buffer, midiMessages, 0, buffer.getNumSamples());
     arActiveVoices.store (synth.countSoundingVoices(), std::memory_order_relaxed);
    #if RDH_TEST_HOOKS
-    if (lfoTraceOn)   // each voice at the block end: sounding, on the LFO path
+    if (lfoTraceOn)   // each voice at the block end: sounding, on the LFO path, on the filter envelope's, in a held start
         for (size_t i = 0; i < voiceCache.size(); ++i)
             lfoTrace << "LFV v=" << (int) i << " act=" << (voiceCache[i]->isVoiceActive() ? 1 : 0)
-                     << " on=" << (voiceCache[i]->isOnLfoPath() ? 1 : 0) << "\n";
+                     << " on=" << (voiceCache[i]->isOnLfoPath() ? 1 : 0)
+                     << " fe=" << (voiceCache[i]->isOnFilterEnvPath() ? 1 : 0)
+                     << " he=" << (voiceCache[i]->isOnHeldStart() ? 1 : 0) << "\n";
    #endif
     // The legacy move advances on this block's multiples of 16 of the running
     // position, as the voices' copies did.

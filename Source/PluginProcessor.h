@@ -178,9 +178,10 @@ public:
     void setReleaseTraceForTesting (bool on) noexcept;
     juce::String traceRelease();
 
-    // Renderer diagnostics: an LFO on the filter. Each block's inputs that
-    // decide it ("LFB ...": the LFOs before they advance, every slot, the
-    // instance sources, the filter parameters), then each voice's entries and
+    // Renderer diagnostics: an LFO or the filter envelope on the filter. Each
+    // block's inputs that decide it ("LFB ...": the LFOs before they advance,
+    // every slot, the instance sources, the filter parameters; "LFP ...": the
+    // envelope's amount, the voice path), then each voice's entries and
     // exits ("LFE ..."), joins at a block boundary ("LFC ...") and values at
     // each coefficient update ("LFG ..."); traceLfoFilter returns and clears them.
     void setLfoTraceForTesting (bool on) noexcept;

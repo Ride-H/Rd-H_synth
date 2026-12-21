@@ -85,7 +85,7 @@ cmake --build build --target RdhRender --parallel
 | `--block-pattern <n,n,...>` | ブロックの長さを列の順に繰り返す（1〜8192。いちばん長い値で準備する。テスト用のビルド） |
 | `--trace-ramp` | ブロックごとに、パラメーターの変更の移しの状態（音量・従来の経路のフィルター・各ボイスの補正とフィルターの移し）を出力（テスト用のビルド） |
 | `--trace-release` | ブロックごとに、各ボイスのエンベロープの段・値・離鍵の時の値・リリースの率と、ブロックの中の離鍵を出力（エンベロープのリリースの検査用。テスト用のビルド） |
-| `--trace-lfo-filter` | ブロックごとに、LFO でフィルターを動かすかを決める入力（LFO の状態・全スロット・インスタンスの源・カットオフとレゾナンス）と、各ボイスが LFO でフィルターを動かす処理に入る・出ること・ブロックの境のつなぎ・16 サンプルごとに先に求めた点のカットオフとレゾナンス（`LFG`。入ったとき・速さが変わったときと、フィルターエンベロープの動き出し（アタック + 20 ms）の間はその時点の値）・中間点の係数（`LFM`）を出力（LFO でフィルターを動かす処理の検査用。テスト用のビルド） |
+| `--trace-lfo-filter` | ブロックごとに、LFO でフィルターを動かすかを決める入力（LFO の状態・全スロット・インスタンスの源・カットオフとレゾナンス）と、各ボイスが LFO かフィルターエンベロープでフィルターを動かす処理に入る・出ること（`LFE`。`start`・`enter`・`exit` は LFO、`fstart`・`fenter`・`fexit` はエンベロープ、`fhold` は鳴っている途中で量が 0 から動いた所、`hsvf`・`hdf1` はその間に状態変数フィルターへ替えた所と直接形 I へ戻した所）・ブロックの境のつなぎ・16 サンプルごとに先に求めた点のカットオフとレゾナンス（`LFG`。入ったとき・速さが変わったときと、フィルターエンベロープの動き出しと速い段の間はその時点の値）・中間点の係数（`LFM`）・ノートの開始で合わせた基のカットオフ（`LFN`）・ボイスの終わりで戻したフィルターエンベロープ（`LFX`）を出力（フィルターを動かす処理の検査用。テスト用のビルド） |
 
 出力に NaN / Inf が含まれる場合は終了コード 2 で失敗します。
 
@@ -120,6 +120,7 @@ cmake --build build --target RdhAutoReduceTest RdhEngineTest --parallel
 
 MPE の検証（標準ライブラリのみ・数秒）、極端なピッチで出力が有界であることの検証、発音中のプリセットの切替の検証、
 発音中のパラメーターの変更の検証、エンベロープのリリースの検証、LFO でフィルターを動かしたときの段差の音の検証、
+フィルターエンベロープの弾き始めと離鍵の検証、
 ベンドの平滑化と OSC の位相とエンベロープと LFO でフィルターを動かすときのフィルターの単体テスト:
 
 ```sh
@@ -129,6 +130,7 @@ python3 test_presets/verify_preset_switch.py ./build/RdhRender_artefacts/Release
 python3 test_presets/verify_param_click.py ./build/RdhRender_artefacts/Release/RdhRender
 python3 test_presets/verify_release.py ./build/RdhRender_artefacts/Release/RdhRender
 python3 test_presets/verify_lfo_filter.py ./build/RdhRender_artefacts/Release/RdhRender
+python3 test_presets/verify_filter_env.py ./build/RdhRender_artefacts/Release/RdhRender
 cmake --build build --target RdhMpeTest RdhEnvelopeTest RdhLfoFilterTest --parallel
 ./build/RdhMpeTest_artefacts/Release/RdhMpeTest
 ./build/RdhEnvelopeTest_artefacts/Release/RdhEnvelopeTest
