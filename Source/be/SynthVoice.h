@@ -52,8 +52,9 @@ struct LegacyFilterMove
 // (false in a block that switches a preset at zero output), the running
 // position of the block's first sample (the filter moves update on its
 // multiples of 16 and 4), the legacy path's move (nullptr while the voice
-// filter path is on), and the LFO on the filter (nullptr when no LFO moves
-// Cutoff or Reso in this block).
+// filter path is on), the LFO on the filter (nullptr when no LFO moves
+// Cutoff or Reso in this block), and whether the filter envelope's amount is
+// in use (the processor's threshold: the parameter's 0 is not exactly 0).
 struct VoiceBlockContext
 {
     bool                    rampsAllowed = false;
@@ -61,6 +62,7 @@ struct VoiceBlockContext
     const LegacyFilterMove* legacy = nullptr;
     bool                    legacyMoving = false;   // legacy != nullptr and its move is under way
     const rdh::synth::LfoFilterContext* lfo = nullptr;
+    bool                    filterEnvOn = false;
 };
 
 //==============================================================================
@@ -157,11 +159,23 @@ public:
             cutoffSmoothed.setCurrentAndTargetValue (eval.cutoff);   // not the previous note's value
             resoTarget = eval.reso;
         }
-        if (blockCtx->lfo != nullptr)   // an LFO moves the filter: the note starts on the voice's move
+        else
         {
-            captureLfoNotes();
-            startLfoMove();
+            alignBaseCutoff();
         }
+        // The filter envelope starts, or an LFO moves the filter: the note
+        // starts on the state-variable filter. With the filter envelope, a
+        // voice whose last note has ended starts from a cleared filter: what
+        // still rang there would step at the first sample. A stolen voice goes
+        // on from the sound it had.
+        fenvSvf = blockCtx->filterEnvOn && filterEnv.isMoving();
+        if (fenvSvf && filterLeftOver)
+            iirFilter[0].reset();
+        filterLeftOver = false;
+        if (blockCtx->lfo != nullptr)
+            captureLfoNotes();
+        if (blockCtx->lfo != nullptr || fenvSvf)
+            startSvfMove (true);
         noteGain = noteGainStart = noteGainTarget = eval.gain;
         noteGainPos = mpeRampLength;
         noteGainOn  = noteMatrix && (noteCtx->gain || eval.gain != 1.0f);
@@ -203,6 +217,7 @@ public:
                 fold = fenvOldCopy;
                 fold.noteOff();
             }
+            const bool rested = ! filterEnv.isMoving();
             filterEnv.noteOff();
             if (fenvCorrFresh)
             {
@@ -210,6 +225,12 @@ public:
                 fenvLastDelta = (double) fold.getNextSample() - (double) now.getNextSample();
                 fenvCorr.offset (fenvLastDelta);
             }
+            // A held start (see filterEnvBlock) draws the release too, unless
+            // the envelope came to rest earlier in this block.
+            if (fenvHold && (rested || ! (blockCtx->filterEnvOn && filterEnv.isReleasing())))
+                endHold (false);
+            if (! fenvHold && blockCtx->filterEnvOn && blockCtx->rampsAllowed && voiceFilterPath && filterEnv.isReleasing() && ! onSvfPath())
+                enterFenvSvf();   // the release moves the cutoff from here
             fmEngine.noteOff();
             noiseGen.noteOff();
         }
@@ -291,15 +312,22 @@ public:
         if (mpeRampActive || mpeBendRatio != 1.0 || noteGainOn || mpeForceSegments)
         {
             if (renderMpeSegments (buffer, startSample, numSamples, sr, gainScale))
+            {
+                filterLeftOver = true;   // an auto reduce fade ended the note
                 return;
+            }
         }
         else if (ramping())
         {
             if (renderRamping (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
+            {
+                filterLeftOver = true;
                 return;
+            }
         }
         else if (renderSamples (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
         {
+            filterLeftOver = true;
             return;
         }
 
@@ -384,7 +412,7 @@ public:
         else if (filterMoving && dfWarm >= 2)
             iirFilter[0].setCoefficients (juce::IIRCoefficients (dfC[0], dfC[1], dfC[2], 1.0, dfC[3], dfC[4]));
         filterMoving = false;
-        lfoPath = dfLoad = svfOn = false;
+        lfoPath = dfLoad = dfNote = svfOn = fenvSvf = fenvHold = false;
     }
 
     // Re-preparing at the same sample rate (the synthesiser does not pass it
@@ -460,8 +488,9 @@ public:
     // `jumpBase`: the cutoff parameter changed or the path began, so the base
     // cutoff is set to its target at once (the correction does the ramp).
     // `egStarts`: the filter envelope amount left 0, so the envelope, stopped
-    // until now, starts its attack; its motion is drawn with coefficients every
-    // 4 samples for the attack time plus 20 ms.
+    // until now, starts its attack (filterEnvBlock has held the start or put
+    // the voice on the state-variable filter): the fine section by time, as at
+    // a note start.
     void beginVoiceFilterMove (bool jumpBase, bool egStarts) noexcept
     {
         if (! blockCtx->rampsAllowed || ! isVoiceActive() || ! voiceFilterPath)
@@ -478,22 +507,62 @@ public:
             c.filterAt (c.grid, lfoNotes, c.notePath ? lfoNumNotes : 0, baseF, baseQ);
             keepLfoRef (c);
         }
+        // The envelope at rest: its next value (a new sustain, joined by
+        // fenvCorr). Moving: the value it has, for its next step is its own
+        // motion, not a jump for the correction to take back.
         rdh::synth::Envelope e = filterEnv;
-        const float fenv = e.getNextSample() + (float) fenvCorr.s2;
+        const float fenv = (blockCtx->filterEnvOn && filterEnv.isMoving() ? filterEnv.getValue() : e.getNextSample()) + (float) fenvCorr.s2;
         const double sr = getSampleRate();
         const double eff = juce::jlimit (20.0, sr * 0.49, (double) (baseF * std::exp2f (fenv * filterEnvAmount * 7.0f)));
         corrF.offset (std::log2 (f0) - std::log2 (eff) - corrF.s2);
         corrQ.offset (std::log2 (q0) - std::log2 ((double) baseQ) - corrQ.s2);
-        if (egStarts)
-        {
-            // Fine updates for the attack, then every 16 samples until the
-            // envelope has reached its sustain (drawing the decay with the
-            // normal 64-sample transposed form would leave a click).
-            const auto ep = filterEnv.getParameters();
-            fineUntil = blockCtx->pos + (std::int64_t) std::ceil ((ep.attack + 0.02) * sr);
-            moveUntil = blockCtx->pos + (std::int64_t) std::ceil ((ep.attack + ep.decay) * sr);
-        }
+        if (egStarts && (fenvSvf || fenvHold))
+            fineUntil = blockCtx->pos + fineSamples (sr);
+        if (fenvHold)
+            moveUntil = std::numeric_limits<std::int64_t>::max();   // until endHold
         beginFilterMove (false);
+    }
+
+    // The filter envelope on the voice filter, once per block while the voice
+    // filter path is on, after the block's filter setters and before
+    // lfoFilterBlock and beginVoiceFilterMove. While the envelope moves (attack,
+    // decay, release) and its amount is in use, the voice's filter is the
+    // state-variable filter of the LFO path: with coefficients changed every 64
+    // samples the transposed form steps at each change, and near the upper
+    // limit of the cutoff its poles ring close to the Nyquist frequency. A
+    // sounding voice enters it here (note starts and note-offs enter at their
+    // own sample) and leaves it once the envelope has reached its sustain or
+    // its end, or the amount is no longer in use: the direct form I continues
+    // and lands on the normal path's coefficients at a 64-sample boundary.
+    // An amount that leaves 0 while the note sounds, with no LFO on the filter,
+    // starts the envelope from a held start instead (`egStarts`, renderHeld):
+    // for the same motion through a sound's low partials the state-variable
+    // filter gives a louder 1-8 kHz band than the direct form I.
+    void filterEnvBlock (bool egStarts) noexcept
+    {
+        const bool moving = blockCtx->filterEnvOn && filterEnv.isMoving();
+        if (fenvHold)
+        {
+            if (! moving || blockCtx->lfo != nullptr)
+                endHold (moving);
+        }
+        else if (fenvSvf)
+        {
+            if (! moving)
+                leaveFenvSvf();
+        }
+        else if (moving && blockCtx->rampsAllowed && isVoiceActive())
+        {
+            if (egStarts && blockCtx->lfo == nullptr && ! lfoPath)
+            {
+                fenvHold = heldFirst = true;   // beginVoiceFilterMove starts the move
+               #if RDH_TEST_HOOKS
+                traceFilterEvent (blockCtx->pos, "fhold");
+               #endif
+            }
+            else
+                enterFenvSvf();
+        }
     }
 
     // An LFO on the filter (the block context's `lfo`), once per block while
@@ -564,13 +633,25 @@ public:
     }
 
     bool isOnLfoPath() const noexcept { return lfoPath; }
+    bool isOnFilterEnvPath() const noexcept { return fenvSvf; }
+    bool isOnHeldStart() const noexcept { return fenvHold; }
+    bool isOnSvfPath() const noexcept { return onSvfPath(); }
 
     // After a switch at zero output (the filter state cleared and the moves
-    // ended): a sounding voice starts the LFO path again from the context.
-    void restartLfoFilter() noexcept
+    // ended): a sounding voice whose filter an LFO or the filter envelope moves
+    // starts the state-variable filter again from this block's values.
+    void restartSvfFilter() noexcept
     {
-        if (blockCtx->lfo != nullptr && isVoiceActive())
-            startLfoMove();
+        if (! isVoiceActive())
+            return;
+        fenvSvf = blockCtx->filterEnvOn && filterEnv.isMoving();
+        if (fenvSvf)
+        {
+            alignBaseCutoff();
+            voiceBase = cutoffSmoothed.getCurrentValue();
+        }
+        if (blockCtx->lfo != nullptr || fenvSvf)
+            startSvfMove (false);
     }
 
     void setFilterEnvAmount (float a)                          { filterEnvAmount = a; }
@@ -586,7 +667,9 @@ public:
             fmEngine.setPitchRatioFactors (pitchFactor, ratioFactorPerOp);
     }
 
-    // Enables the per-64-sample coefficient path. While active the
+    // Enables the voice's own coefficients: every 64 samples, or the
+    // state-variable filter while the filter envelope or an LFO moves them
+    // (filterEnvBlock, lfoFilterBlock). While active the
     // legacy processor-side setFilterCoefficients path must stay quiet; the
     // processor forces a coefficient resync when the path deactivates.
     void setFilterTarget (float cutoffHz, float reso, bool active)
@@ -924,8 +1007,19 @@ private:
     bool renderRamping (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
                         double sr, double baseF, float gainScale) noexcept
     {
-        return lfoPath ? renderSamples<true, true> (target, targetStart, n, absStart, sr, baseF, gainScale)
-                       : renderSamples<true> (target, targetStart, n, absStart, sr, baseF, gainScale);
+        if (fenvHold)
+            return renderHeld (target, targetStart, n, absStart, sr, baseF, gainScale);
+       #if RDH_TEST_HOOKS
+        const bool wasMoving = filterMoving;
+        const bool ended = onSvfPath() ? renderSamples<true, true> (target, targetStart, n, absStart, sr, baseF, gainScale)
+                                       : renderSamples<true> (target, targetStart, n, absStart, sr, baseF, gainScale);
+        if (wasMoving && ! filterMoving && ! ended)
+            traceFilterEvent (blockCtx->pos + absStart + n, "landed");   // within this call
+        return ended;
+       #else
+        return onSvfPath() ? renderSamples<true, true> (target, targetStart, n, absStart, sr, baseF, gainScale)
+                           : renderSamples<true> (target, targetStart, n, absStart, sr, baseF, gainScale);
+       #endif
     }
 
     // The per-sample voice loop (kept out of line so that what calls it, with
@@ -933,8 +1027,9 @@ private:
     // target from targetStart; absStart is the same position in the block
     // (fade log). Returns true when an auto reduce fade ended and stopped the
     // voice.
-    // Lfo: the LFO path's filter (it does not change inside the loop; a loop
-    // of its own, so that the other moves are compiled as before).
+    // Lfo: the state-variable filter of the LFO path, also used while the
+    // filter envelope moves (it does not change inside the loop; a loop of its
+    // own, so that the other moves are compiled as before).
     template <bool Ramping = false, bool Lfo = false>
     RDH_NOINLINE bool renderSamples (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
                                      double sr, double baseF, float gainScale) noexcept
@@ -1006,7 +1101,8 @@ private:
             }
             if (! moved)
             {
-            // Per-64-sample coefficient path (FilterEnv / matrix Cutoff-Reso).
+            // Per-64-sample coefficient path (the filter envelope at rest or
+            // its amount 0 / matrix Cutoff-Reso without an LFO).
             // Default (voiceFilterPath == false) skips everything → legacy
             // processor-side coefficients stay in charge, output bit-exact.
             if (voiceFilterPath)
@@ -1276,6 +1372,13 @@ private:
         fadeLeft = 0;
         fenvCorr.stop();
         finishFilterMove();
+       #if RDH_TEST_HOOKS
+        if (lfoTraceSink != nullptr && filterEnv.isActive())
+            *lfoTraceSink << "LFX v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) (blockCtx->pos + offset))
+                          << " st=" << filterEnv.getStage() << " val=" << relG9 (filterEnv.getValue()) << "\n";
+       #endif
+        filterEnv.reset();   // it does not keep the voice alive: a release still under way must not start the next note
+        filterLeftOver = true;
         clearCurrentNote();
     }
 
@@ -1323,7 +1426,7 @@ private:
         }
         filterMoveLegacy = legacyKind;
         if (legacyKind)
-            lfoPath = svfOn = false;
+            lfoPath = svfOn = fenvSvf = fenvHold = false;
     }
 
     // From the coefficients in use to the legacy path's values by the voice's
@@ -1366,7 +1469,7 @@ private:
     // The cutoff and Q of the coefficients in use (inverse of makeLowPass).
     void currentFQ (double& f, double& q) const noexcept
     {
-        if (svfOn)   // the LFO path's filter: the values in use (the midpoint's too)
+        if (svfOn)   // the state-variable filter: the values in use (the midpoint's too)
         {
             const double sr = getSampleRate();
             f = juce::jlimit (20.0, sr * 0.49, std::atan (svfC.g) * sr / juce::MathConstants<double>::pi);
@@ -1418,21 +1521,187 @@ private:
         std::copy (lfoNotes, lfoNotes + lfoRefNumNotes, lfoRefNotes);
     }
 
-    // A note start or a reset on the LFO path: the voice's move from its next
-    // sample, with the first coefficients from the context.
-    void startLfoMove() noexcept
+    // The state-variable filter draws the voice: an LFO moves the filter
+    // (lfoPath), or the filter envelope does (fenvSvf), or both.
+    bool onSvfPath() const noexcept { return lfoPath || fenvSvf; }
+
+    // The base cutoff at its target at once: at a note start (an idle voice
+    // does not advance it, so it still holds an earlier note's value, or the
+    // initial 8000 Hz) and at a restart at zero output.
+    void alignBaseCutoff() noexcept
+    {
+       #if RDH_TEST_HOOKS
+        if (lfoTraceSink != nullptr && ! juce::exactlyEqual (cutoffSmoothed.getCurrentValue(), cutoffSmoothed.getTargetValue()))
+            *lfoTraceSink << "LFN v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) blockCtx->pos)
+                          << " from=" << relG9 (cutoffSmoothed.getCurrentValue()) << " to=" << relG9 (cutoffSmoothed.getTargetValue()) << "\n";
+       #endif
+        cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
+    }
+
+    // The fine section by time from the filter envelope's start: the attack
+    // (at most 50 ms: a longer one moves slowly, see fenvSpeed) plus 20 ms.
+    std::int64_t fineSamples (double sr) const noexcept
+    {
+        return (std::int64_t) std::ceil ((juce::jmin (0.05, (double) filterEnv.getParameters().attack) + 0.02) * sr);
+    }
+
+    // How far the envelope's stage moves the cutoff in 16 samples, in octaves (a
+    // cutoff held at its limits is not told apart), and the speeds from which
+    // its coefficients are computed every 4 and every 2 samples.
+    float fenvSpeed() const noexcept { return std::abs (filterEnvAmount) * 7.0f * 16.0f * filterEnv.getStageRate(); }
+    static constexpr float kFenvFast = 0.02f, kFenvVeryFast = 0.25f;
+
+    // A note start (`noteStart`) or a reset on the state-variable filter: the
+    // voice's move from its next sample, with the first coefficients from the
+    // values there. fenvSvf is set by the caller.
+    void startSvfMove (bool noteStart) noexcept
     {
         filterMoving = true;
         filterMoveLegacy = false;
-        lfoPath = dfLoad = true;
+        lfoPath = blockCtx->lfo != nullptr;
+        dfLoad = true;
+        dfNote = noteStart && fenvSvf;
         svfOn = false;
         dfWarm = 0;
-        keepLfoRef (*blockCtx->lfo);
+        if (lfoPath)
+            keepLfoRef (*blockCtx->lfo);
        #if RDH_TEST_HOOKS
-        if (lfoTraceSink != nullptr)
-            *lfoTraceSink << "LFE v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) blockCtx->pos) << " start\n";
+        if (lfoPath)
+            traceFilterEvent (blockCtx->pos, "start");
+        if (fenvSvf)
+            traceFilterEvent (blockCtx->pos, "fstart");
        #endif
     }
+
+    // A sounding voice enters the state-variable filter because the filter
+    // envelope moves: its move re-anchored from the coefficients in use. On the
+    // LFO path it is there already and its values hold the envelope: anchored
+    // again, the LFO's own motion since the last update (a square's jump) would
+    // be taken for a change to join.
+    RDH_NOINLINE void enterFenvSvf() noexcept
+    {
+        fenvSvf = true;
+        if (! (lfoPath && filterMoving && ! filterMoveLegacy))
+        {
+            beginVoiceFilterMove (false, false);
+            if (! filterMoving || filterMoveLegacy)
+                fenvSvf = false;
+            else if (dfWarm >= 2 && ! svfOn)   // a direct form I move was running: its history becomes the filter's state
+                lfoSvfEnter();
+        }
+       #if RDH_TEST_HOOKS
+        if (fenvSvf)
+            traceFilterEvent (blockCtx->pos, "fenter");
+       #endif
+    }
+
+    // A held start: the filter envelope started on a sounding note because its
+    // amount left 0 (fenvHold, until the envelope rests, a release included).
+    // The voice is drawn by the direct form I with coefficients along the
+    // envelope, and by the state-variable filter while the cutoff is above a
+    // border, where the direct form's poles ring close to the Nyquist
+    // frequency. The form is chosen at multiples of the update's step on the
+    // running position (so not by the block's length), from the cutoff in use
+    // and from where the envelope's stage takes it by the next choice.
+    RDH_NOINLINE bool renderHeld (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
+                                  double sr, double baseF, float gainScale) noexcept
+    {
+        const double border = juce::jmin (11000.0, sr * 0.25);
+        for (int done = 0; done < n;)
+        {
+            const std::int64_t pos = blockCtx->pos + absStart + done;
+            if (heldFirst || (pos & 3) == 0)
+            {
+                const float speed = fenvSpeed();
+                heldStep = speed > kFenvVeryFast ? 2 : speed > kFenvFast || pos < fineUntil ? 4 : 16;
+            }
+            // 16 samples at once, but 4 where a stage may end: the next one may need the finer steps.
+            const int step = heldStep;
+            const int unit = step < 16 ? step : (pos & 3) == 0 && ! filterEnv.stageEndsWithin (17) ? 16 : 4;
+            const int len = juce::jmin (n - done, unit - (int) (pos & (unit - 1)));
+            if (heldFirst || (pos & (step - 1)) == 0)
+            {
+                heldFirst = false;
+                double f, q;
+                currentFQ (f, q);
+                const double way = filterEnv.getStage() == 1 ? 1.0 : -1.0;   // the attack rises, the others fall
+                const double next = f * std::exp2 (way * (double) filterEnvAmount * 7.0 * (double) filterEnv.getStageRate() * (double) step);
+                // Below Q 0.7 the filter's faster pole comes near the Nyquist frequency at lower cutoffs.
+                const bool svf = juce::jmax (f, next) > border * juce::jmin (1.0, q / 0.7);
+                if (svf != fenvSvf)
+                    switchHeldForm (svf, pos);
+                else if (! svf && step < 16 && dfWarm >= 2)
+                    dfFirst = true;   // new coefficients at this sample
+            }
+            const bool ended = fenvSvf ? renderSamples<true, true> (target, targetStart + done, len, absStart + done, sr, baseF, gainScale)
+                                       : renderSamples<true> (target, targetStart + done, len, absStart + done, sr, baseF, gainScale);
+            if (ended)
+                return true;
+            done += len;
+        }
+        return false;
+    }
+
+    // The other form takes over with the state and the coefficients in use
+    // (dfC and the history are kept at every sample by both). The move is not
+    // anchored again: the coefficients in use are some samples old, and the
+    // envelope's own motion since then would be taken for a change to join.
+    void switchHeldForm (bool svf, std::int64_t pos) noexcept
+    {
+        fenvSvf = svf;
+        if (! svf)
+            dfLoad = dfNote = svfOn = false;
+        else if (dfWarm >= 2 && ! svfOn)
+            lfoSvfEnter();
+        dfFirst = true;
+        svfHaveNext = false;
+       #if RDH_TEST_HOOKS
+        traceFilterEvent (pos, svf ? "hsvf" : "hdf1");
+       #else
+        juce::ignoreUnused (pos);
+       #endif
+    }
+
+    // Ends a held start at the block's first sample or at a note-off: `svf`,
+    // the state-variable filter goes on (an LFO starts to move the filter);
+    // otherwise the envelope rests or its amount is no longer in use, and the
+    // move ends as after any other change.
+    RDH_NOINLINE void endHold (bool svf) noexcept
+    {
+        fenvHold = false;
+        moveUntil = 0;
+        if (svf)
+        {
+            if (! fenvSvf)
+                switchHeldForm (true, blockCtx->pos);
+            return;
+        }
+        fineUntil = 0;
+        if (fenvSvf)
+            leaveFenvSvf();
+    }
+
+    // The filter envelope no longer moves the cutoff. Unless an LFO keeps the
+    // state-variable filter, the direct form I continues from dfC and the
+    // history (filterMoveSample) and ends the move as after any other change.
+    void leaveFenvSvf() noexcept
+    {
+        fenvSvf = false;
+        fineUntil = 0;
+        if (! lfoPath)
+            dfLoad = dfNote = svfOn = false;
+       #if RDH_TEST_HOOKS
+        traceFilterEvent (blockCtx->pos, "fexit");
+       #endif
+    }
+
+   #if RDH_TEST_HOOKS
+    RDH_NOINLINE void traceFilterEvent (std::int64_t pos, const char* kind)
+    {
+        if (lfoTraceSink != nullptr)
+            *lfoTraceSink << "LFE v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) pos) << " " << kind << "\n";
+    }
+   #endif
 
     // A sounding voice enters the LFO path: its move re-anchored from the
     // coefficients in use to the context's values.
@@ -1444,25 +1713,32 @@ private:
             lfoPath = false;
         else if (dfWarm >= 2 && ! svfOn)   // a direct form I move was running: its history becomes the filter's state
             lfoSvfEnter();
+        else if (svfOn)   // already there for the filter envelope: its next value was looked ahead without the LFO
+            dfFirst = true;
        #if RDH_TEST_HOOKS
-        if (lfoTraceSink != nullptr && lfoPath)
-            *lfoTraceSink << "LFE v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) blockCtx->pos) << " enter\n";
+        if (lfoPath)
+            traceFilterEvent (blockCtx->pos, "enter");
        #endif
     }
 
     // The LFO no longer moves the filter: on the voice filter path the move is
     // re-anchored to the normal path's values, the base cutoff set to its
     // target at once (its 5 ms ramp would move the coefficients in 64-sample
-    // steps; the correction does the ramp). When the voice path ended,
+    // steps; the correction does the ramp). While the filter envelope moves
+    // (fenvSvf) the voice stays on the state-variable filter, which takes its
+    // current and next values from this block again. When the voice path ended,
     // renderNextBlock moves to the legacy path.
     void leaveLfoPath() noexcept
     {
-        lfoPath = dfLoad = svfOn = false;   // dfC and the history continue the filter in direct form I
+        lfoPath = false;
+        if (! fenvSvf)
+            dfLoad = svfOn = false;   // dfC and the history continue the filter in direct form I
         if (filterMoving && ! filterMoveLegacy)
             beginVoiceFilterMove (true, false);
+        if (svfOn)
+            dfFirst = true;
        #if RDH_TEST_HOOKS
-        if (lfoTraceSink != nullptr)
-            *lfoTraceSink << "LFE v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) blockCtx->pos) << " exit\n";
+        traceFilterEvent (blockCtx->pos, "exit");
        #endif
     }
 
@@ -1470,7 +1746,7 @@ private:
     // state with the coefficients (the legacy path's exact ones, or those in use).
     void finishFilterMove() noexcept
     {
-        lfoPath = dfLoad = svfOn = false;
+        lfoPath = dfLoad = dfNote = svfOn = fenvSvf = fenvHold = false;
         if (! filterMoving)
             return;
         filterMoving = false;
@@ -1498,9 +1774,10 @@ private:
                                c[2] * dfX1 - c[4] * dfY1);
     }
 
-    // The LFO path's values at running position `at`: the matrix's filter part
-    // there, the filter envelope `fenv` and the corrections on top (no log2 /
-    // exp2 round trip while a correction is idle), as the filter's coefficients.
+    // The state-variable filter's values at running position `at`: the matrix's
+    // filter part there (without an LFO: the base cutoff and the resonance), the
+    // filter envelope `fenv` and the corrections on top (no log2 / exp2 round
+    // trip while a correction is idle), as the filter's coefficients.
     RDH_NOINLINE rdh::synth::LfoSvf::Coeffs lfoValuesAt (std::int64_t at, float fenv, double sr) noexcept
     {
         float fC = voiceBase, qC = resoTarget;
@@ -1513,8 +1790,8 @@ private:
         if (lfoTraceSink != nullptr)
         {
             char buf[160];
-            std::snprintf (buf, sizeof (buf), "LFG v=%d pos=%lld f=%.9g q=%.9g fq=%.17g qq=%.17g\n",
-                           lfoTraceVoice, (long long) at, (double) fC, (double) qC, fq, qq);
+            std::snprintf (buf, sizeof (buf), "LFG v=%d pos=%lld f=%.9g q=%.9g fq=%.17g qq=%.17g fine=%d\n",
+                           lfoTraceVoice, (long long) at, (double) fC, (double) qC, fq, qq, lfoTraceFine);
             *lfoTraceSink << buf;
         }
        #endif
@@ -1522,9 +1799,9 @@ private:
     }
 
     // The coefficients in use change: the direct form I's biquad is kept equal
-    // to them, so that every way out of the LFO path (finishFilterMove,
-    // endRamps, the re-anchor of a move, the legacy path) continues from the
-    // biquad and the input / output history as the filter would.
+    // to them, so that every way out of this path (finishFilterMove, endRamps,
+    // the re-anchor of a move, the legacy path) continues from the biquad and
+    // the input / output history as the filter would.
     void setLfoSvfCoeffs (const rdh::synth::LfoSvf::Coeffs& c) noexcept
     {
         svfC = c;
@@ -1548,7 +1825,7 @@ private:
         dfFirst = true;
     }
 
-    // A coefficient update of the LFO path (pos: the running position):
+    // A coefficient update of the state-variable filter (pos: the running position):
     //  - at a multiple of 16 p: the value looked ahead for p (one point earlier)
     //    is used, and the value for p + 16 is looked ahead (the filter envelope
     //    and the corrections of p: they act 16 samples late on this path);
@@ -1556,11 +1833,18 @@ private:
     //  - entering, after a note start or a reset, and after the fine section:
     //    the value at this sample and the next multiple of 16 (no midpoint
     //    before it);
-    //  - in the fine section (the filter envelope starting): the value here
-    //    every 4 samples.
+    //  - in the fine section (the filter envelope starting, or while its stage
+    //    moves the cutoff fast, judged at each multiple of 4): the value here
+    //    every 4 samples, or every 2 while a stage of a few milliseconds moves
+    //    it by octaves.
     RDH_NOINLINE void lfoSvfUpdate (std::int64_t pos, float fenv, double sr) noexcept
     {
-        if (pos < fineUntil)
+        const float speed = fenvSpeed();
+        svfMask = speed > kFenvVeryFast ? 1 : speed > kFenvFast ? 3 : 7;
+       #if RDH_TEST_HOOKS
+        lfoTraceFine = (pos < fineUntil ? 1 : 0) | (svfMask != 7 ? 2 : 0) | (svfMask == 1 ? 4 : 0);
+       #endif
+        if (svfMask != 7 || pos < fineUntil)
         {
             dfFirst = false;
             setLfoSvfCoeffs (lfoValuesAt (pos, fenv, sr));
@@ -1599,8 +1883,8 @@ private:
         }
     }
 
-    // One sample of the voice filter on the LFO path: the state-variable
-    // filter (the direct form I's history kept for the way out). The envelope,
+    // One sample of the state-variable filter (an LFO or the filter envelope
+    // moves it; the direct form I's history kept for the way out). The envelope,
     // the base cutoff and the corrections advance as in filterMoveSample; the
     // updates are out of line, so the per-sample part stays small.
     float lfoSvfSample (float x, int posInBlock, double sr) noexcept
@@ -1635,7 +1919,9 @@ private:
             }
             return y;
         }
-        if (dfFirst || (pos & (pos < fineUntil ? 3 : 7)) == 0)
+        // Every 8 samples (svfMask); every 4 or 2 in the fine section, and at the
+        // first multiple of 4 after the envelope's stage became fast.
+        if (dfFirst || (pos & svfMask) == 0 || ((pos & 3) == 0 && (pos < fineUntil || fenvSpeed() > kFenvFast)))
             lfoSvfUpdate (pos, fenv, sr);
         float y = lfoSvf.process (svfC, x);
         JUCE_SNAP_TO_ZERO (y);
@@ -1643,16 +1929,25 @@ private:
         return y;
     }
 
-    // A note start or a reset on the LFO path: the first coefficients from the
-    // context, set as the transposed form's before its two warm-up samples.
+    // A note start or a reset on the state-variable filter: the first
+    // coefficients (from the LFO's context, or the base cutoff and the
+    // resonance), set as the transposed form's before its two warm-up samples.
+    // At a note start the envelope's fine section begins here: the note's first
+    // sample is not known before (startNote knows only the block).
     RDH_NOINLINE void loadLfoCoefficients (std::int64_t pos, float fenv, double sr) noexcept
     {
         dfLoad = false;
-        const auto* lc = blockCtx->lfo;
-        if (lc == nullptr)
-            return;
-        float fC, qC;
-        lc->filterAt (pos, lfoNotes, lc->notePath ? lfoNumNotes : 0, fC, qC);
+        if (dfNote)
+        {
+            dfNote = false;
+            fineUntil = pos + fineSamples (sr);
+        }
+       #if RDH_TEST_HOOKS
+        traceFilterEvent (pos, "first");
+       #endif
+        float fC = voiceBase, qC = resoTarget;
+        if (const auto* lc = blockCtx->lfo)
+            lc->filterAt (pos, lfoNotes, lc->notePath ? lfoNumNotes : 0, fC, qC);
         iirFilter[0].setCoefficients (juce::IIRCoefficients::makeLowPass (
             sr, juce::jlimit (20.0f, (float) (sr * 0.49), fC * std::exp2f (fenv * filterEnvAmount * 7.0f)), qC));
     }
@@ -1898,9 +2193,18 @@ private:
     rdh::synth::LfoSvf lfoSvf;
     rdh::synth::LfoSvf::Coeffs svfC, svfCur, svfNext;
     bool svfOn = false, svfHaveNext = false, svfShort = false;
+    // The filter envelope moves the filter (the same filter without or with an
+    // LFO); the next sample is a note's first one (with dfLoad); the next update
+    // is where the position has none of these bits (7, or 3 / 1 in a fast stage).
+    // A held start (see renderHeld), its first sample to come, its update step;
+    // the voice's last note has ended and left its filter ringing.
+    bool fenvSvf = false, dfNote = false, fenvHold = false, heldFirst = false, filterLeftOver = false;
+    std::uint8_t heldStep = 16;
+    int  svfMask = 7;
    #if RDH_TEST_HOOKS
     juce::String* lfoTraceSink = nullptr;
     int           lfoTraceVoice = 0;
+    int           lfoTraceFine = 0;   // the fine section's reasons at the last update (1 time, 2 speed, 4 every 2 samples)
     // Release traces (last, so the other members keep their offsets).
     juce::String*        relTraceSink = nullptr;
     int                  relTraceVoice = 0;

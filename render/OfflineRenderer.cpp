@@ -180,17 +180,32 @@
                          wave, phase offset, phase, increment per sample and
                          held value; the instance sources; cutoff, resonance
                          and sample rate; every slot as source:dest:amount:
-                         curve:enable), each voice's entries and exits ("LFE"),
+                         curve:enable), each voice's entries and exits ("LFE
+                         v=<voice> pos=<block start> start | enter | exit" for
+                         the LFO, "fstart | fenter | fexit" for the filter
+                         envelope, "fhold" where its amount left 0 on a
+                         sounding note and "hsvf | hdf1" where such a start
+                         changes to the state-variable filter and back (pos: the
+                         sample), "first": the note's first sample there,
+                         "landed": back on the normal path within the call that
+                         ends at pos), a base cutoff set at a note start ("LFN
+                         from= to="), a filter envelope reset at the end of a
+                         voice ("LFX st=<stage> val="), what puts a voice on the
+                         envelope's filter ("LFP famt=<amount> path=<voice
+                         filter path on> zero=<switched at zero> cut=<cutoff>"),
                          joins at a block boundary ("LFC v=<voice> pos=<grid>
                          dF=<log2> dQ=<log2>"), the values looked ahead at each
                          multiple of 16 for the point 16 samples on, the values
                          at an entry, at a rate change and every 4 samples while
-                         the filter envelope starts ("LFG v=<voice> pos=<point> f=<cutoff>
-                         q=<resonance> fq=<with the envelope and corrections>
-                         qq=<...>"), the midpoint coefficients ("LFM v=<voice>
-                         pos=<sample> g= k= a1= a2= a3="), then each voice at the
+                         the filter envelope starts or moves fast ("LFG v=<voice>
+                         pos=<point> f=<cutoff> q=<resonance> fq=<with the
+                         envelope and corrections> qq=<...> fine=<sum of 1: the
+                         envelope starts, 2: it moves fast, 4: every 2 samples>"),
+                         the midpoint coefficients ("LFM v=<voice> pos=<sample>
+                         g= k= a1= a2= a3="), then each voice at the
                          block end ("LFV v=<voice> act=<sounding> on=<on the LFO
-                         path>").
+                         path> fe=<on the filter envelope's> he=<in a start
+                         from amount 0>").
   ==============================================================================
 */
 

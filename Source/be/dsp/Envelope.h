@@ -39,6 +39,24 @@ public:
     const Parameters& getParameters() const noexcept { return parameters; }
     bool isActive() const noexcept    { return state != State::idle; }
     bool isReleasing() const noexcept { return state == State::release; }
+    // Attack, decay or release: the value changes from sample to sample.
+    bool isMoving() const noexcept    { return state != State::idle && state != State::sustain; }
+    // The current stage's change per sample (its size; 0 when not moving).
+    float getStageRate() const noexcept
+    {
+        return state == State::attack ? attackRate
+             : state == State::decay ? decayRate
+             : state == State::release ? releaseRate : 0.0f;
+    }
+
+    // The current stage (attack, decay or release) may end within the next n samples.
+    bool stageEndsWithin (int n) const noexcept
+    {
+        const float d = (float) n * getStageRate();
+        return state == State::attack ? envelopeVal + d >= 1.0f
+             : state == State::decay ? envelopeVal - d <= parameters.sustain
+             : state == State::release && envelopeVal - d <= 0.0f;
+    }
 
     void setSampleRate (double newSampleRate) noexcept
     {
@@ -143,9 +161,9 @@ public:
         return envelopeVal;
     }
 
+    int   getStage() const noexcept        { return (int) state; }   // 0 idle, 1 attack, 2 decay, 3 sustain, 4 release
     // Read-only state for the test builds' traces and the unit test (no effect
     // on the values).
-    int   getStage() const noexcept        { return (int) state; }   // 0 idle, 1 attack, 2 decay, 3 sustain, 4 release
     float getValue() const noexcept        { return envelopeVal; }
     float getReleaseStart() const noexcept { return releaseStart; }
     float getReleaseRate() const noexcept  { return releaseRate; }

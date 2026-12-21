@@ -12,6 +12,8 @@
 //    a small sustain); sustain changes during the release have no effect; a
 //    release-time change gives value at the note-off / (new time x sr); a
 //    second note-off computes from the current value until the next block.
+// 3. stageEndsWithin (n) is true at every sample from which the attack, decay
+//    or release ends within the next n samples, and not much earlier.
 #include <JuceHeader.h>
 #include "Envelope.h"
 #include <cmath>
@@ -200,6 +202,51 @@ int main()
         CHECK (e.isReleasing(), "released at value 0");
         e.setParameters (p);
         CHECK (! e.isActive(), "a release from value 0 stops at setParameters");
+    }
+    // ---- 3. stageEndsWithin -------------------------------------------------
+    {
+        std::mt19937 rng (31);
+        long long ends = 0;
+        int missed = 0, early = 0;
+        for (int run = 0; run < 2000; ++run)
+        {
+            auto pick = [&] (int k) { return (int) (rng() % (unsigned) k); };
+            auto time = [&] { return 0.0005f * std::pow (1000.0f, (float) pick (1000) / 1000.0f); };   // 0.5 ms .. 0.5 s
+            const double sr = std::vector<double> { 44100.0, 48000.0, 96000.0, 192000.0 }[(size_t) pick (4)];
+            const int n = std::vector<int> { 1, 4, 17, 64 }[(size_t) pick (4)];
+            Envelope e;
+            e.setSampleRate (sr);
+            e.setParameters (P (time(), time(), (float) pick (5) / 4.0f, time()));
+            e.noteOn();
+            const int offAt = pick ((int) (0.3 * sr));
+            int since = 0;   // samples for which it has been true in this stage
+            for (int i = 0; i < (int) (0.6 * sr) && e.isActive(); ++i)
+            {
+                if (i == offAt) { e.noteOff(); since = 0; }
+                if (! e.isMoving()) { e.getNextSample(); continue; }
+                const int stage = e.getStage();
+                since = e.stageEndsWithin (n) ? since + 1 : 0;
+                // the stage with n more samples drawn, from a copy (only where the answer is no, or just turned to yes)
+                if (since == 0 && i % 7 == 0)
+                {
+                    Envelope c = e;
+                    for (int k = 0; k < n; ++k) c.getNextSample();
+                    missed += c.getStage() != stage;
+                }
+                e.getNextSample();
+                if (e.getStage() != stage)
+                {
+                    ++ends;
+                    missed += since == 0;
+                    early += since > n + 2 + (int) (0.001 * sr);   // a float step more at most near the end of long stages
+                    since = 0;
+                }
+            }
+        }
+        CHECK (missed == 0, "stageEndsWithin: %d ends not announced", missed);
+        CHECK (early == 0, "stageEndsWithin: %d ends announced too early", early);
+        CHECK (ends > 3000, "stageEndsWithin: %lld ends of stages seen", ends);
+        std::printf ("3. %lld ends of stages\n", ends);
     }
     std::printf ("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

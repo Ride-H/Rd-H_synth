@@ -107,6 +107,9 @@ jobs:
       - name: Verify an LFO on the filter (no zipper noise)
         run: python3 test_presets/verify_lfo_filter.py ./build-ci/RdhRender_artefacts/Release/RdhRender
 
+      - name: Verify the filter envelope (no ringing or click at note starts and note-offs)
+        run: python3 test_presets/verify_filter_env.py ./build-ci/RdhRender_artefacts/Release/RdhRender
+
       - name: Plugin code has no test entry points
         # nm writes to files so that a failing nm stops the step; each file must
         # show a symbol known to be there before its absence check means anything.
@@ -118,7 +121,7 @@ jobs:
           for s in setSimulatedLoadForTesting setMpeForceSegments traceMpe writeLog \
                    setPresetSwitchGainOffForTesting setPresetSwitchGainLogForTesting tracePresetSwitch \
                    describeVoiceSettings seedNoiseForTesting traceRamps \
-                   traceRelease setReleaseTraceForTesting traceLfoFilter setLfoTraceForTesting; do
+                   traceRelease setReleaseTraceForTesting traceLfoFilter setLfoTraceForTesting traceFilterEvent; do
             grep -q "$s" render.syms || { echo "renderer symbols not readable ($s)"; exit 1; }
             if grep -q "$s" plugin.syms; then
               echo "test entry point $s found in the plugin code"; exit 1
