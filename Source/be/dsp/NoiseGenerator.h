@@ -84,6 +84,11 @@ public:
         brownState = 0.0f;
     }
 
+    // A voice that ends: only the envelope starts again. The colour filters
+    // keep their state, so that a note sounds as it did before the voice
+    // ended (pink and brown noise go on from where they were).
+    void resetEnvelope() noexcept { adsr.reset(); }
+
     bool isActive()  const { return adsr.isActive(); }
     const Envelope& envelope() const noexcept { return adsr; }   // read-only (test traces)
     bool isEnabled() const { return enabled; }

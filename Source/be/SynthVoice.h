@@ -415,8 +415,9 @@ public:
         lfoPath = dfLoad = dfNote = svfOn = fenvSvf = fenvHold = false;
     }
 
-    // Re-preparing at the same sample rate (the synthesiser does not pass it
-    // on): every correction ends, a filter move hands its state back.
+    // Preparing while no voice sounds (at an unchanged sample rate the
+    // synthesiser does not reach the voices): every correction ends, a filter
+    // move hands its state back.
     void finishRampsKeepingState() noexcept
     {
         ampCorr.stop();
@@ -635,7 +636,6 @@ public:
     bool isOnLfoPath() const noexcept { return lfoPath; }
     bool isOnFilterEnvPath() const noexcept { return fenvSvf; }
     bool isOnHeldStart() const noexcept { return fenvHold; }
-    bool isOnSvfPath() const noexcept { return onSvfPath(); }
 
     // After a switch at zero output (the filter state cleared and the moves
     // ended): a sounding voice whose filter an LFO or the filter envelope moves
@@ -1377,7 +1377,12 @@ private:
             *lfoTraceSink << "LFX v=" << lfoTraceVoice << " pos=" << juce::String ((juce::int64) (blockCtx->pos + offset))
                           << " st=" << filterEnv.getStage() << " val=" << relG9 (filterEnv.getValue()) << "\n";
        #endif
-        filterEnv.reset();   // it does not keep the voice alive: a release still under way must not start the next note
+        // These do not keep the voice alive (FM and noise when they are switched
+        // off): what is left of a release must not go into the next note.
+        filterEnv.reset();
+        pitchEnvelope.reset();
+        fmEngine.reset();
+        noiseGen.resetEnvelope();
         filterLeftOver = true;
         clearCurrentNote();
     }

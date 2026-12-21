@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-エンベロープのリリースを検証する（減衰・アタックの途中で離鍵した音が、次のブロックで切れたり、極端に長くなったりしないこと）。
+エンベロープのリリースを検証する（減衰・アタックの途中で離鍵した音が、次のブロックで切れたり、極端に長くなったりしないこと。
+終わった音が、次の音や無音の間に残らないこと）。
 
     python3 test_presets/verify_release.py <RdhRender のパス>
 
@@ -15,6 +16,9 @@
   4. 内蔵プリセット Pluck（ノート 36・48・60・ブロック 256 / 512）: 離鍵の後 20 ms の 1〜8 kHz 帯の最大が、離鍵の前 20 ms の最大
      + 1 dB 以下。最後に 0 でないサンプルが、模擬が 0 になる最初のサンプルを含むブロックの中にあり（ボイスはエンベロープが
      終わったブロックの終わりまで描かれ、フィルターの尾が残る）、模擬の終わりの後の出力が離鍵の前 20 ms の最大の 1e-3 倍以下。
+  5. 全 16 ボイスを使う和音が鳴り終わった後の 1 音が、和音の無いときの同じ音と、サンプルまで一致すること: ピッチエンベロープ
+     （±12 半音）のアタックの途中・ディケイの途中で離した和音、フィルターエンベロープのディケイの途中で離した和音。
+  6. FM / ノイズを、和音を押さえている間に切り、鳴り終わってから入れ直しても、鍵を押すまで音が出ないこと。
   どの検査も、対象の音が鳴っていることを確かめる（無音で通らない）。
 """
 import array
@@ -105,14 +109,29 @@ def write_preset(path, overrides, base_file):
         f.write(xml)
 
 
+def note_events(at, notes=(64,), on=True):
+    ev = []
+    for k in notes:
+        ev += ["--midi2", "@%d" % at, "1", "noteon" if on else "noteoff", str(k), "100" if on else "0"]
+    return ev
+
+
+def chord_events(at, off):
+    return note_events(at, range(40, 56)) + note_events(off, range(40, 56), False)
+
+
 def render(r, work, overrides, secs, block, note, vel, off, extra=(), base_file="test-white.rdhs"):
+    events = ["--midi2", "@0", "1", "noteon", str(note), str(vel)] + list(extra)
+    if off is not None:
+        events += ["--midi2", "@%d" % off, "1", "noteoff", str(note), "0"]
+    return render_notes(r, work, overrides, secs, block, events, base_file)
+
+
+def render_notes(r, work, overrides, secs, block, events, base_file="test-white.rdhs"):
     preset = os.path.join(work, "p.rdhs")
     write_preset(preset, overrides, base_file)
     raw = os.path.join(work, "out.f32")
-    cmd = [r, preset, os.devnull, "--secs", str(secs), "--sr", str(SR), "--block", str(block), "--raw-f32", raw,
-           "--midi2", "@0", "1", "noteon", str(note), str(vel)] + list(extra)
-    if off is not None:
-        cmd += ["--midi2", "@%d" % off, "1", "noteoff", str(note), "0"]
+    cmd = [r, preset, os.devnull, "--secs", str(secs), "--sr", str(SR), "--block", str(block), "--raw-f32", raw] + events
     p = subprocess.run(cmd, capture_output=True, text=True)
     data = array.array("f")
     if p.returncode == 0 and os.path.exists(raw):
@@ -231,6 +250,36 @@ def main():
                 ok = ratio <= 1.0 and lo <= ln < hi and tail <= 1e-3 * pre
                 check(ok, "note %d block %d: after - before %+.1f dB, last nonzero %d in [%d, %d), tail / peak %.1e"
                       % (note, blk, ratio, ln, lo, hi, tail / pre))
+
+        print("== 5. a note after a chord on all 16 voices has ended: the same samples as without the chord")
+        secs, at = 0.7, int(0.45 * SR)
+        n = int(secs * SR)
+        fenv = {"filterCutoff": 800.0, "filter_env_amount": 0.5, "filter_env_attack": 0.005, "filter_env_decay": 0.3,
+                "filter_env_sustain": 0.2, "filter_env_release": 0.3}
+        for label, ov, off in (("pitch envelope +12, released in its attack", {"pitchEnvAmount": 12.0, "pitchEnvAttack": 0.1}, 0.05),
+                               ("pitch envelope -12, released in its attack", {"pitchEnvAmount": -12.0, "pitchEnvAttack": 0.1}, 0.05),
+                               ("pitch envelope +12, released in its decay", {"pitchEnvAmount": 12.0, "pitchEnvAttack": 0.01}, 0.04),
+                               ("filter envelope, released in its decay", fenv, 0.05)):
+            p = dict(BASE, **{"filter_env_amount": 0.001, "release": 0.005, **ov})
+            x = render_notes(r, work, p, secs, 256, chord_events(0, int(off * SR)) + note_events(at))
+            y = render_notes(r, work, p, secs, 256, note_events(at))
+            ok = len(x) == n and len(y) == n and max(abs(v) for v in y[at:]) > 1e-2 and max(abs(v) for v in x[:at]) > 1e-2
+            diff = max(abs(a - b) for a, b in zip(x[at:], y[at:])) if ok else float("inf")
+            check(ok and diff == 0.0, "%s: largest difference %.2g" % (label, diff))
+
+        print("== 6. FM or noise switched off under held notes and on again after they have ended: silence")
+        secs, off, again = 0.8, int(0.1 * SR), int(0.3 * SR)
+        n = int(secs * SR)
+        for label, pid, ov in (("FM", "fm_enable", {"fm_output_level": 0.5, "fm_op1_level": 0.8, "fm_op1_release": 1.0}),
+                               ("noise", "noise_enable", {"noise_level": 0.5, "noise_eg_release": 1.0})):
+            p = dict(BASE, **{"release": 0.005, pid: 1, **ov})
+            ev = chord_events(0, off)
+            for pos, value in ((off // 2, 0), (again, 1)):
+                ev += ["--event", "%.9f" % ((pos + 0.5) / n), pid, str(value)]
+            x = render_notes(r, work, p, secs, 256, ev + note_events(int(0.7 * SR)))
+            ok = len(x) == n and max(abs(v) for v in x[:off]) > 1e-2 and max(abs(v) for v in x[int(0.7 * SR):]) > 1e-2
+            rest = max(abs(v) for v in x[int(0.2 * SR):int(0.7 * SR)]) if ok else float("inf")
+            check(ok and rest == 0.0, "%s: peak before the next note %.2g" % (label, rest))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)
