@@ -76,6 +76,10 @@
                                                   applied (takes precedence)
                            reprepare -            prepareToPlay again at the
                                                   same sample rate and block size
+                           reprepare <rate>:<block>  prepareToPlay for another
+                                                  rate or block size (the file
+                                                  and the blocks drawn keep the
+                                                  command's)
     --realtime         : render as a real-time host would. By default the
                          renderer tells the processor it renders offline
                          (setNonRealtime), where auto reduce never acts. With
@@ -418,6 +422,16 @@ namespace
     {
         if (e.id == "reprepare")
         {
+            if (e.value != "-")
+            {
+                sr    = e.value.upToFirstOccurrenceOf (":", false, false).getDoubleValue();
+                block = e.value.fromFirstOccurrenceOf (":", false, false).getIntValue();
+                if (sr < 1000.0 || block < 1)
+                {
+                    std::cerr << "--event reprepare needs - or <rate>:<block>\n";
+                    return false;
+                }
+            }
             proc.prepareToPlay (sr, block);
             return true;
         }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-オシレーターの周波数がサンプルレートを超える極端な設定でも、出力が有界であることを検証する。
+オシレーターの周波数がサンプルレートを超える極端な設定や、低いサンプルレートでも、出力が有界であることを検証する。
 
     python3 test_presets/verify_osc_range.py <RdhRender のパス>
 
@@ -11,6 +11,8 @@ Mod Matrix の Pitch +24 半音・ピッチ EG +24 半音・ユニゾンのデ�
      （44.1 kHz でノート 103・120・127、192 kHz でノート 127。OSC 3 つ × ユニゾン 4・デチューン 50 セント）
   2. 周波数がサンプルレートを超えた音は、折り返した周波数で鳴る
      （ノート 127・行列 +24・サイン波・44.1 kHz: 増分 1.13776、44100 × 0.13776 ≒ 6075 Hz）
+  3. サンプルレートの半分より高いカットオフ（20000 Hz・Q 0.707、起動した直後の値）のまま 11.025〜38 kHz で鳴らしても、
+     全サンプルが有限で、ピークが 44.1 kHz の ±1 dB 以内（ノート 45・サイン波）
 """
 import array
 import math
@@ -95,6 +97,17 @@ def run_checks(r, work, check):
     inc = 440.0 * 2.0 ** ((127 - 69) / 12.0) * 4.0 / 44100.0
     want = 44100.0 * min(inc % 1.0, 1.0 - inc % 1.0)
     check(code == 0 and abs(hz - want) <= 0.01 * want, "heard at %.1f Hz (expected %.1f Hz)" % (hz, want))
+
+    print("== 3. sample rates whose half is below the cutoff (sine, note 45, cutoff 20000 Hz)")
+    preset = os.path.join(work, "low.rdhs")
+    write_preset(preset, {**base, "waveType": 0, "osc2Enable": 0, "osc3Enable": 0, "unisonVoices": 1, "unisonDetune": 0.0,
+                          "pitchEnvAmount": 0.0, "mod_slot0_enable": 0, "filterCutoff": 20000.0, "filterResonance": 0.707})
+    level = {}
+    for sr in (44100, 11025, 22050, 32000, 38000):
+        x, code = render(r, work, preset, sr, 0.4, 45)
+        finite = code == 0 and len(x) > 0 and all(math.isfinite(v) for v in x)
+        level[sr] = 20 * math.log10(max(max(abs(v) for v in x), 1e-15)) if finite else float("inf")
+        check(finite and level[44100] > -40.0 and abs(level[sr] - level[44100]) <= 1.0, "%d Hz: peak %.1f dBFS" % (sr, level[sr]))
 
 
 if __name__ == "__main__":

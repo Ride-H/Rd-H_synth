@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-発音中にパラメーターを 1 つ急に変えてもクリックが出ないことを検証する（ホストのオートメーション・ノブの操作）。
+発音中にパラメーターを 1 つ急に変えても、ホストが再生の準備（prepareToPlay）をやり直しても、クリックが出ないことを検証する。
 
     python3 test_presets/verify_param_click.py <RdhRender のパス>
 
@@ -14,6 +14,10 @@
      最大が -60 dBFS 以下であること。変更の時点の入力の値で過渡の大きさが変わるので、ノートの開始を 2 通りずらす。
   2. サステインを変えたとき、補正が終わった後（変更の 100 ms 後から）の出力が、最初から新しい値で描いた出力と
      サンプルまで一致すること（値が新しい値に落ち着くこと）。
+  3. 和音が鳴っている間に、同じサンプルレートで prepareToPlay を 3 ブロック続けて呼び直した出力が、呼び直さない出力と
+     サンプルまで一致すること: フィルターエンベロープがサステインで止まっているとき、ベロシティがカットオフを動かしているとき、
+     音量・サステイン・カットオフを変えた次のブロックから、プリセットを切り替えるフェードの途中、別のブロック長での呼び直し。
+     （ボイスごとのフィルターの係数はノートの開始から 64 サンプルごとに計算し直すので、ノートの開始をブロックの頭からずらす。）
 """
 import array
 import math
@@ -50,7 +54,7 @@ def write_preset(path, overrides):
         f.write(xml)
 
 
-def render(r, work, overrides, events, offset, note_off):
+def render(r, work, overrides, events, offset, note_off, extra=()):
     preset = os.path.join(work, "p.rdhs")
     write_preset(preset, dict(BASE, **overrides))
     raw = os.path.join(work, "out.f32")
@@ -61,6 +65,7 @@ def render(r, work, overrides, events, offset, note_off):
         cmd += ["--midi2", "@%d" % on, "1", "noteon", str(k), "100", "--midi2", "@%d" % note_off, "1", "noteoff", str(k), "0"]
     for pid, value in events:
         cmd += ["--event", "%.9f" % ((CHANGE + 0.5) / total), pid, str(value)]
+    cmd += extra
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         print("  renderer failed: " + p.stderr.strip()[-300:], flush=True)
@@ -134,6 +139,29 @@ def main():
         start = CHANGE + int(0.1 * SR)
         check(c0 == 0 and c1 == 0 and len(x1) == len(x0) and x1[start:held] == x0[start:held],
               "sustain 1.0 -> 0.5: identical from 100 ms after the change")
+
+        print("== 3. prepareToPlay called again while the chord sounds (same samples as without the calls)")
+        other = os.path.join(work, "other.rdhs")
+        write_preset(other, dict(BASE, filterCutoff=1500.0, volume=0.6))
+        shut = {"filterCutoff": 500.0, "filter_env_amount": -1.0, "filter_env_sustain": 1.0, "filter_env_decay": 0.05}
+        velocity = {"filterCutoff": 500.0, "mod_slot0_source": 2, "mod_slot0_dest": 1, "mod_slot0_amount": -0.5, "mod_slot0_enable": 1}
+        load = (int(0.3 * int(SECS * SR)) + BLOCK - 1) // BLOCK * BLOCK   # the block in which --midload loads
+        cases = (("filter envelope at its sustain, amount -1", shut, [], [], CHANGE, "-"),
+                 ("velocity on the cutoff", velocity, [], [], CHANGE, "-"),
+                 ("after volume 0.7 -> 0.1", {}, [("volume", 0.1)], [], CHANGE + BLOCK, "-"),
+                 ("after sustain 1.0 -> 0.2", {}, [("sustain", 0.2)], [], CHANGE + BLOCK, "-"),
+                 ("after cutoff 200 -> 3000", {"filterCutoff": 200.0}, [("filterCutoff", 3000.0)], [], CHANGE + BLOCK, "-"),
+                 ("in the fade of a preset switch", {}, [], ["--midload", other], load + 2 * BLOCK, "-"),
+                 ("for blocks of 1024 samples, filter envelope at its sustain", shut, [], [], CHANGE, "%d:1024" % SR))
+        for name, base, events, extra, at, value in cases:
+            again = list(extra)
+            for k in range(3):
+                again += ["--event", "%.9f" % ((at + k * BLOCK + 0.5) / int(SECS * SR)), "reprepare", value]
+            x1, c1 = render(r, work, base, events, 0.0094, held, again)
+            x0, c0 = render(r, work, base, events, 0.0094, held, extra)
+            ok = c0 == 0 and c1 == 0 and len(x0) == len(x1) == int(SECS * SR) and max(abs(v) for v in x0[at:held]) > 1e-3
+            diff = max(abs(p - q) for p, q in zip(x0, x1)) if ok else float("inf")
+            check(ok and diff == 0.0, "%s: largest difference %.2g" % (name, diff))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)

@@ -533,6 +533,22 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     cachedSampleRate = sampleRate;
     synth.setCurrentPlaybackSampleRate (sampleRate);
 
+    arSampleRate = sampleRate;
+    overloadDetector.prepare (sampleRate, rdh::synth::OverloadDetector::windowSamplesFor (sampleRate, samplesPerBlock));
+    autoReduce.prepare (sampleRate, rdh::synth::FMEngine::naturalOsRatioFor (sampleRate));
+    arSmoothedLoad = 0.0;
+    arWindowsSeen  = 0;
+    cpuUsagePercent.store (0.0f);
+    resetAutoReduce();
+
+    // A new rate has stopped every voice (the synthesiser does). Voices that
+    // still sound mean the host prepares again at the same rate, for example
+    // for a new block size: their coefficients, glides, positions and a preset
+    // switch under way do not depend on it and go on untouched (only auto
+    // reduce, above, starts over, and with it the FM oversampling ratio).
+    if (anyVoiceActive())
+        return;
+
     for (auto& l : lfo)   // sample-rate change: phase-increment conversion
         l.prepare (sampleRate);
 
@@ -548,27 +564,16 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     legacyMove.q.stop();
     runPos = 0;
 
+    // Limited as in processBlock: above half the rate the filter is unstable.
     const auto coeffs = juce::IIRCoefficients::makeLowPass (
-                            sampleRate, cachedCutoff, cachedResonance);
+                            sampleRate, juce::jlimit (20.0, sampleRate * 0.49, (double) cachedCutoff),
+                            (double) juce::jlimit (0.1f, 10.0f, cachedResonance));
     legacyMove.target = coeffs;
     for (auto* v : voiceCache) // no dynamic_cast
     {
-        // A sounding voice whose filter an LFO or the filter envelope moves
-        // keeps the coefficients it uses: the next block re-anchors its move
-        // from them.
-        const bool keep = (v->isOnSvfPath() || v->isOnHeldStart()) && v->isVoiceActive();
         v->finishRampsKeepingState();   // the synthesiser does not reach the voices at an unchanged rate
-        if (! keep)
-            v->setFilterCoefficients (coeffs);
+        v->setFilterCoefficients (coeffs);
     }
-
-    arSampleRate = sampleRate;
-    overloadDetector.prepare (sampleRate, rdh::synth::OverloadDetector::windowSamplesFor (sampleRate, samplesPerBlock));
-    autoReduce.prepare (sampleRate, rdh::synth::FMEngine::naturalOsRatioFor (sampleRate));
-    arSmoothedLoad = 0.0;
-    arWindowsSeen  = 0;
-    cpuUsagePercent.store (0.0f);
-    resetAutoReduce();
 
     // Preset switching: 10 ms fades, 200 ms wait limit. A fade-out or hold in
     // progress commits the loaded values now and fades back in (no jump to 1);
