@@ -20,6 +20,10 @@ LFO 1（サイン）をカットオフかレゾナンスに掛ける。float32 �
      後に始まるブロック（441 サンプルごと）でカットオフ 1000 → 1100（Q 5）かレゾナンス 3 → 3.5 に変えても、変更の前後
      （300 サンプル前〜20 ms 後）の帯域の最大が、変える値を初めから保った 2 つの描画の大きいほう（跳びそのもの）+ 3 dB
      以下であること（以前のビルドはカットオフで +14.4 dB・レゾナンスで +10.0 dB）。
+  6. 同じ測り方で、音の頭（フィルターエンベロープ 量 0.3・アタック 50 ms）の、矩形 20 Hz の LFO の跳びの 9 サンプル前に
+     カットオフ 1000 → 1100 に変えたとき（LFO がカットオフを動かす音と、レゾナンスを動かす音）と、サインの LFO の速さを
+     5 → 15 Hz に変えるのと同じブロックでカットオフ 1000 → 1100 に変えたとき（比べる相手は、速さだけを変えた描画）も、
+     + 3 dB 以下であること（以前のビルドは +16.1・+7.0・+6.6 dB）。
   どの描画も、0.3〜1.3 s の出力のピークが -20 dBFS 以上であること（音が出ている）。1 と 2 の描画は、同じブロックの長さの
   LFO を使わない描画との差の最大が下限以上であること（LFO が効く深さ。量 1.0・8 Hz は -10 dBFS、量 0.5・2 Hz は
   -25 dBFS、レゾナンスは -18.5 dBFS。深さを半分にすると 9〜14 dB 下がって落ちる）。
@@ -134,6 +138,23 @@ def main():
         if not ok:
             fails.append(msg)
 
+    def knob(name, ov, block, at, pid, old, new, also=None):
+        """`pid` changed from old to new in the block that starts at `at` (with `also` changed there in every render)."""
+        a, z, when = max(0, at - 4410), at + 4410, "%.12f" % ((at + 0.5) / (SECS * SR))
+        common, level = ["--event", when, also[0], str(also[1])] if also else [], []
+        for start, event in ((old, ["--event", when, pid, str(new)]), (old, []), (new, [])):
+            x, code = render(r, work, dict(ov, **{pid: start}), block, common + event)
+            if code != 0 or len(x) != int(SECS * SR) or not all(math.isfinite(v) for v in x):
+                level = None
+                break
+            level.append(db(max(abs(v) for v in band(x[a:z])[at - 300 - a:at + int(0.02 * SR) - a])))
+        ok = level is not None and level[0] <= max(level[1:]) + 3.0
+        text = "render failed" if level is None else "%.1f dBFS, the jump itself %.1f dBFS (limit +3 dB over it: %+.1f)" % (
+            level[0], max(level[1:]), level[0] - max(level[1:]))
+        print(("  ok   " if ok else "  FAIL ") + "%s: %s" % (name, text), flush=True)
+        if not ok:
+            fails.append(name)
+
     with tempfile.TemporaryDirectory(prefix="verify_lfo_filter_") as work:
         plain = {b: measure(r, work, {}, b) for b in (64, 256, 512)}
         print("== 1. LFO 1 (sine) -> cutoff, cutoff 2000, Q 0.707 (1-8 kHz band peak over 0.3-1.3 s)")
@@ -167,23 +188,18 @@ def main():
         print("== 5. a knob moved 3 samples after a jump of a square LFO on the filter (1-8 kHz band peak from 300 samples before to 20 ms after)")
         at = 47 * 441                     # the block that starts 7 samples after a multiple of 16
         rate = SR / (2 * (at - 3) / 5)    # the 5th jump of the square (down) 3 samples before it
-        a, z = at - 4410, at + 4410
         for dest, name, pid, old, new, q in ((1, "LFO on the cutoff, cutoff 1000 -> 1100, Q 5", "filterCutoff", 1000.0, 1100.0, 5.0),
                                              (2, "LFO on the resonance, resonance 3 -> 3.5", "filterResonance", 3.0, 3.5, 3.0)):
             ov = dict(lfo(rate, 0.4, dest), lfo1_wave=3, filterCutoff=1000.0, filterResonance=q)
-            level = []
-            for start, event in ((old, ["--event", "%.12f" % ((at + 0.5) / (SECS * SR)), pid, str(new)]), (old, []), (new, [])):
-                x, code = render(r, work, dict(ov, **{pid: start}), 441, event)
-                if code != 0 or len(x) != int(SECS * SR) or not all(math.isfinite(v) for v in x):
-                    level = None
-                    break
-                level.append(db(max(abs(v) for v in band(x[a:z])[at - 300 - a:at + int(0.02 * SR) - a])))
-            ok = level is not None and level[0] <= max(level[1:]) + 3.0
-            text = "render failed" if level is None else "%.1f dBFS, the jump itself %.1f dBFS (limit +3 dB over it: %+.1f)" % (
-                level[0], max(level[1:]), level[0] - max(level[1:]))
-            print(("  ok   " if ok else "  FAIL ") + "%s: %s" % (name, text), flush=True)
-            if not ok:
-                fails.append(name)
+            knob(name, ov, 441, at, pid, old, new)
+
+        print("== 6. a knob moved at the start of a note, and in the block where the LFO's rate changes (the same measure)")
+        env = {"attack": 0.02, "filter_env_amount": 0.3, "filter_env_attack": 0.05, "filter_env_decay": 0.5, "filter_env_sustain": 0.5}
+        for dest, name, q in ((1, "cutoff", 5.0), (2, "resonance", 3.0)):   # block 6 starts at 2196, 9 samples before the jump up at 2205
+            ov = dict(lfo(20.0, 0.4, dest), lfo1_wave=3, filterResonance=q, **env)
+            knob("start of a note, LFO on the %s, cutoff 1000 -> 1100" % name, ov, 366, 2196, "filterCutoff", 1000.0, 1100.0)
+        ov = dict(lfo(5.0, 0.4), filterResonance=5.0, **dict(env, filter_env_attack=0.005, filter_env_decay=2.0, filter_env_sustain=0.3))
+        knob("LFO (sine) 5 -> 15 Hz in the same block, cutoff 1000 -> 1100", ov, 279, 79 * 279, "filterCutoff", 1000.0, 1100.0, ("lfo1_rate", 15.0))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)
