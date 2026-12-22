@@ -502,6 +502,12 @@ public:
             cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
         voiceBase = cutoffSmoothed.getCurrentValue();
         float baseF = voiceBase, baseQ = resoTarget;
+        // The envelope at rest: its next value (a new sustain, joined by
+        // fenvCorr). Moving: the value it has, for its next step is its own
+        // motion, not a jump for the correction to take back.
+        rdh::synth::Envelope e = filterEnv;
+        const float fenv = (blockCtx->filterEnvOn && filterEnv.isMoving() ? filterEnv.getValue() : e.getNextSample()) + (float) fenvCorr.s2;
+        const double sr = getSampleRate();
         if (lfoPath && blockCtx->lfo != nullptr)   // the LFO path: the values at the block's first multiple of 16
         {
             const auto& c = *blockCtx->lfo;
@@ -511,16 +517,19 @@ public:
             // from those in use: a jump of the LFO between the two would go into
             // the correction. None in the fine section, and none to trust after a
             // rate change in this block (looked ahead with the old increment):
-            // from those in use.
+            // from the old settings' values there, which lfoFilterBlock has kept,
+            // with the last block's envelope amount, as lfoValuesAt works them out.
             if (svfOn && svfHaveNext && ! dfFirst)
                 svfFQ (svfNext, f0, q0);
+            else if (joinHave)
+            {
+                const float fP = joinF < 0.0f ? baseF : joinF, qP = joinF < 0.0f ? baseQ : joinQ;
+                const float effP = juce::jlimit (20.0f, (float) (sr * 0.49), fP * std::exp2f (fenv * fenvAmountWas * 7.0f));
+                f0 = juce::jlimit (20.0, sr * 0.49, std::exp2 (std::log2 ((double) effP) + joinS2F));
+                q0 = juce::jlimit (0.1, 10.0, std::exp2 (std::log2 ((double) qP) + joinS2Q));
+            }
         }
-        // The envelope at rest: its next value (a new sustain, joined by
-        // fenvCorr). Moving: the value it has, for its next step is its own
-        // motion, not a jump for the correction to take back.
-        rdh::synth::Envelope e = filterEnv;
-        const float fenv = (blockCtx->filterEnvOn && filterEnv.isMoving() ? filterEnv.getValue() : e.getNextSample()) + (float) fenvCorr.s2;
-        const double sr = getSampleRate();
+        joinHave = false;
         const double eff = juce::jlimit (20.0, sr * 0.49, (double) (baseF * std::exp2f (fenv * filterEnvAmount * 7.0f)));
         corrF.offset (std::log2 (f0) - std::log2 (eff) - corrF.s2);
         corrQ.offset (std::log2 (q0) - std::log2 ((double) baseQ) - corrQ.s2);
@@ -588,6 +597,7 @@ public:
     // them).
     void lfoFilterBlock() noexcept
     {
+        joinHave = false;
         const auto* c = blockCtx->lfo;
         if (c == nullptr)
         {
@@ -611,6 +621,10 @@ public:
                       || ! rdh::synth::TwoPoleGlide::same (c->lfo[1].inc, lfoRef.lfo[1].inc)))
             dfFirst = true;
         const int nn = c->notePath ? lfoNumNotes : 0;
+        joinHave = true;   // for beginVoiceFilterMove: joinF < 0 = the context's own values (nothing to join)
+        joinF    = -1.0f;
+        joinS2F  = corrF.s2;
+        joinS2Q  = corrQ.s2;
         if (! c->sameValuesAs (lfoRef) || ! rdh::synth::LfoFilterContext::sameNotes (lfoNotes, nn, lfoRefNotes, lfoRefNumNotes))
         {
             for (int i = 0; i < 2; ++i)
@@ -624,6 +638,8 @@ public:
             c->filterAt (c->grid, lfoNotes, nn, fC, qC);
             const double dF = std::log2 ((double) fP) - std::log2 ((double) fC);
             const double dQ = std::log2 ((double) qP) - std::log2 ((double) qC);
+            joinF = fP;
+            joinQ = qP;
             if (! rdh::synth::TwoPoleGlide::same (dF, 0.0))
                 corrF.offset (dF);
             if (! rdh::synth::TwoPoleGlide::same (dQ, 0.0))
@@ -661,7 +677,9 @@ public:
             startSvfMove (false);
     }
 
-    void setFilterEnvAmount (float a)                          { filterEnvAmount = a; }
+    // Every block, before filterEnvBlock and lfoFilterBlock: the last block's
+    // amount is kept, and what lfoFilterBlock kept in the last block is dropped.
+    void setFilterEnvAmount (float a)                          { fenvAmountWas = filterEnvAmount; filterEnvAmount = a; joinHave = false; }
     void setPitchModFactor  (double f)                         { pitchModFactor = f; }
 
     void setFMPitchRatioFactors (float pitchFactor, const float* ratioFactorPerOp)
@@ -2220,6 +2238,11 @@ private:
     bool fenvSvf = false, dfNote = false, fenvHold = false, heldFirst = false, filterLeftOver = false;
     std::uint8_t heldStep = 16;
     int  svfMask = 7;
+    // The old settings' filter values at the block's first multiple of 16, and
+    // the corrections before the join (lfoFilterBlock -> beginVoiceFilterMove).
+    bool   joinHave = false;
+    float  joinF = 0.0f, joinQ = 0.0f, fenvAmountWas = 0.0f;
+    double joinS2F = 0.0, joinS2Q = 0.0;
    #if RDH_TEST_HOOKS
     juce::String* lfoTraceSink = nullptr;
     int           lfoTraceVoice = 0;
