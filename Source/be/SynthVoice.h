@@ -507,6 +507,13 @@ public:
             const auto& c = *blockCtx->lfo;
             c.filterAt (c.grid, lfoNotes, c.notePath ? lfoNumNotes : 0, baseF, baseQ);
             keepLfoRef (c);
+            // From the values looked ahead for that point before the change, not
+            // from those in use: a jump of the LFO between the two would go into
+            // the correction. None in the fine section, and none to trust after a
+            // rate change in this block (looked ahead with the old increment):
+            // from those in use.
+            if (svfOn && svfHaveNext && ! dfFirst)
+                svfFQ (svfNext, f0, q0);
         }
         // The envelope at rest: its next value (a new sustain, joined by
         // fenvCorr). Moving: the value it has, for its next step is its own
@@ -1471,14 +1478,20 @@ private:
 
     juce::IIRCoefficients legFinal() const noexcept { return blockCtx->legacy != nullptr ? blockCtx->legacy->target : iirFilter[0].getCoefficients(); }
 
+    // A state-variable filter's g and k as a cutoff and a Q.
+    void svfFQ (const rdh::synth::LfoSvf::Coeffs& c, double& f, double& q) const noexcept
+    {
+        const double sr = getSampleRate();
+        f = juce::jlimit (20.0, sr * 0.49, std::atan (c.g) * sr / juce::MathConstants<double>::pi);
+        q = juce::jlimit (0.1, 10.0, 1.0 / c.k);
+    }
+
     // The cutoff and Q of the coefficients in use (inverse of makeLowPass).
     void currentFQ (double& f, double& q) const noexcept
     {
         if (svfOn)   // the state-variable filter: the values in use (the midpoint's too)
         {
-            const double sr = getSampleRate();
-            f = juce::jlimit (20.0, sr * 0.49, std::atan (svfC.g) * sr / juce::MathConstants<double>::pi);
-            q = juce::jlimit (0.1, 10.0, 1.0 / svfC.k);
+            svfFQ (svfC, f, q);
             return;
         }
         float c[5];
@@ -1712,6 +1725,7 @@ private:
     // coefficients in use to the context's values.
     void enterLfoPath() noexcept
     {
+        svfHaveNext = false;   // looked ahead without the LFO: not a start for beginVoiceFilterMove
         lfoPath = true;
         beginVoiceFilterMove (false, false);
         if (! filterMoving || filterMoveLegacy)

@@ -16,6 +16,10 @@ LFO 1（サイン）をカットオフかレゾナンスに掛ける。float32 �
   4. 矩形の LFO で、カットオフを大きく（量 1.0）高いレゾナンスで動かしても出力が有界であること: 16 Hz・Q 10 と
      50 Hz・Q 5（カットオフ 2000）を、ブロック 512 と 64 で描き、有限で、0.8〜1.3 s のピークが 0.3〜0.8 s のピーク
      + 6 dB 以下（増え続けない）、ピークが +12 dBFS 以下（以前のビルドは +7.6〜+8.6 dBFS）。
+  5. 矩形の LFO（量 0.4・カットオフ 1000）がカットオフかレゾナンスを動かしている間に、LFO の値が下がる跳びの 3 サンプル
+     後に始まるブロック（441 サンプルごと）でカットオフ 1000 → 1100（Q 5）かレゾナンス 3 → 3.5 に変えても、変更の前後
+     （300 サンプル前〜20 ms 後）の帯域の最大が、変える値を初めから保った 2 つの描画の大きいほう（跳びそのもの）+ 3 dB
+     以下であること（以前のビルドはカットオフで +14.4 dB・レゾナンスで +10.0 dB）。
   どの描画も、0.3〜1.3 s の出力のピークが -20 dBFS 以上であること（音が出ている）。1 と 2 の描画は、同じブロックの長さの
   LFO を使わない描画との差の最大が下限以上であること（LFO が効く深さ。量 1.0・8 Hz は -10 dBFS、量 0.5・2 Hz は
   -25 dBFS、レゾナンスは -18.5 dBFS。深さを半分にすると 9〜14 dB 下がって落ちる）。
@@ -57,11 +61,11 @@ def write_preset(path, overrides):
         f.write(xml)
 
 
-def render(r, work, overrides, block):
+def render(r, work, overrides, block, extra=()):
     preset = os.path.join(work, "p.rdhs")
     write_preset(preset, dict(BASE, **overrides))
     raw = os.path.join(work, "out.f32")
-    cmd = [r, preset, os.devnull, "--secs", str(SECS), "--sr", str(SR), "--block", str(block), "--raw-f32", raw]
+    cmd = [r, preset, os.devnull, "--secs", str(SECS), "--sr", str(SR), "--block", str(block), "--raw-f32", raw] + list(extra)
     for k in CHORD:
         cmd += ["--midi2", "@0", "1", "noteon", str(k), "100"]
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -159,6 +163,27 @@ def main():
                       % (name, peak, growth, loud), flush=True)
                 if not ok:
                     fails.append(name)
+
+        print("== 5. a knob moved 3 samples after a jump of a square LFO on the filter (1-8 kHz band peak from 300 samples before to 20 ms after)")
+        at = 47 * 441                     # the block that starts 7 samples after a multiple of 16
+        rate = SR / (2 * (at - 3) / 5)    # the 5th jump of the square (down) 3 samples before it
+        a, z = at - 4410, at + 4410
+        for dest, name, pid, old, new, q in ((1, "LFO on the cutoff, cutoff 1000 -> 1100, Q 5", "filterCutoff", 1000.0, 1100.0, 5.0),
+                                             (2, "LFO on the resonance, resonance 3 -> 3.5", "filterResonance", 3.0, 3.5, 3.0)):
+            ov = dict(lfo(rate, 0.4, dest), lfo1_wave=3, filterCutoff=1000.0, filterResonance=q)
+            level = []
+            for start, event in ((old, ["--event", "%.12f" % ((at + 0.5) / (SECS * SR)), pid, str(new)]), (old, []), (new, [])):
+                x, code = render(r, work, dict(ov, **{pid: start}), 441, event)
+                if code != 0 or len(x) != int(SECS * SR) or not all(math.isfinite(v) for v in x):
+                    level = None
+                    break
+                level.append(db(max(abs(v) for v in band(x[a:z])[at - 300 - a:at + int(0.02 * SR) - a])))
+            ok = level is not None and level[0] <= max(level[1:]) + 3.0
+            text = "render failed" if level is None else "%.1f dBFS, the jump itself %.1f dBFS (limit +3 dB over it: %+.1f)" % (
+                level[0], max(level[1:]), level[0] - max(level[1:]))
+            print(("  ok   " if ok else "  FAIL ") + "%s: %s" % (name, text), flush=True)
+            if not ok:
+                fails.append(name)
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)
