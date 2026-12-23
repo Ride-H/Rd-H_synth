@@ -968,7 +968,9 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     const bool  osc3On    = P.osc3On;
     const int   unisonN   = P.unisonN;
     const float unisonDet = P.unisonDet;
-    const float pitchAmt  = P.pitchAmt;
+    // The amount goes in steps of 0.1: nearer to 0 than half a step is 0. The raw
+    // default is 3.6e-7, and the voices skip the pitch envelope only at 0.
+    const float pitchAmt  = std::abs (P.pitchAmt) < 0.05f ? 0.0f : P.pitchAmt;
     const float pitchAtk  = P.pitchAtk;
     const float cutoff    = P.cutoff;
     const float resonance = P.resonance;
