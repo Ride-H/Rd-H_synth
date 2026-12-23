@@ -38,6 +38,7 @@ RdhSynthAudioProcessor::RdhSynthAudioProcessor()
         voiceCache.push_back (v); // cache the raw pointer; the synth owns its lifetime
     }
     synth.attachMpe();
+    synth.attachFilterTails();
     for (auto* v : voiceCache)
     {
         v->setNoteMatrixContext (&noteCtx);
@@ -530,6 +531,7 @@ RdhSynthAudioProcessor::createParameterLayout()
 //==============================================================================
 void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
+    const bool newRate = ! juce::exactlyEqual (cachedSampleRate, sampleRate);
     cachedSampleRate = sampleRate;
     synth.setCurrentPlaybackSampleRate (sampleRate);
 
@@ -541,12 +543,15 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     cpuUsagePercent.store (0.0f);
     resetAutoReduce();
 
-    // A new rate has stopped every voice (the synthesiser does). Voices that
-    // still sound mean the host prepares again at the same rate, for example
-    // for a new block size: their coefficients, glides, positions and a preset
-    // switch under way do not depend on it and go on untouched (only auto
-    // reduce, above, starts over, and with it the FM oversampling ratio).
-    if (anyVoiceActive())
+    // A new rate has stopped every voice (the synthesiser does), and what notes
+    // left in their filters stops too. If anything still sounds, the host
+    // prepares again at the same rate, for example for a new block size:
+    // coefficients, glides, positions, the volume and a preset switch under way
+    // do not depend on it and go on untouched (only auto reduce, above, starts
+    // over, and with it the FM oversampling ratio).
+    if (newRate)
+        synth.clearFilterTails();
+    if (anythingSounds())
         return;
 
     for (auto& l : lfo)   // sample-rate change: phase-increment conversion
@@ -572,7 +577,8 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     for (auto* v : voiceCache) // no dynamic_cast
     {
         v->finishRampsKeepingState();   // the synthesiser does not reach the voices at an unchanged rate
-        v->setFilterCoefficients (coeffs);
+        if (newRate || ! filterPathWasActive)   // on the voice filter path these are not the voices'
+            v->setFilterCoefficients (coeffs);
     }
 
     // Preset switching: 10 ms fades, 200 ms wait limit. A fade-out or hold in
@@ -602,6 +608,11 @@ bool RdhSynthAudioProcessor::anyVoiceActive() const noexcept
         if (v->isVoiceActive())
             return true;
     return false;
+}
+
+bool RdhSynthAudioProcessor::anythingSounds() const noexcept
+{
+    return anyVoiceActive() || synth.filterTailsRing();
 }
 
 void RdhSynthAudioProcessor::applyPresetSwitchGain (juce::AudioBuffer<float>& buffer, SwitchState state) noexcept
@@ -803,9 +814,10 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     buffer.clear();
 
     // --- Preset switching: read -> check -> commit. A preset load
-    //     while voices sound fades the output out on the old values, switches
-    //     at zero and fades back in; while silent it switches as soon as the
-    //     load has ended. Everything below uses the committed values only.
+    //     while voices sound (or what notes left in their filters still rings)
+    //     fades the output out on the old values, switches at zero and fades
+    //     back in; while silent it switches as soon as the load has ended.
+    //     Everything below uses the committed values only.
     const int numSamples = buffer.getNumSamples();
     const std::uint32_t g1 = loadGen.load();
     const int           d1 = loadDepth.load();
@@ -825,7 +837,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         case SwitchState::Normal:
             if (! pending)
                 tryCommit = true;
-            else if (! anyVoiceActive())
+            else if (! anythingSounds())
             {
                 if (d1 == 0)
                     tryCommit = true;
@@ -1317,6 +1329,8 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     lfoCtxWasActive = lfoCtx.active;
 
     if (switchedAtZero)   // the output is 0: finish an algorithm-set switch, clear the filter state
+    {
+        synth.clearFilterTails();
         for (auto* v : voiceCache)
         {
             v->settleFMAlgorithmSetSwitch();
@@ -1325,13 +1339,14 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             if (lfoCtx.active || fenvOn)
                 v->restartSvfFilter();
         }
+    }
 
-    // Volume: a change while voices sound (judged before this block's MIDI)
+    // Volume: a change while anything sounds (judged before this block's MIDI)
     // and no slot on Master Volume moves by the glide; otherwise as before.
     const bool volumeModulated = slotActive && modMatrix.touchesVolume();
     const bool volumeGlideStarts = ! switchedAtZero && ! volumeGlide.active && ! volumeModulated
                                 && prevP != nullptr && ! juce::exactlyEqual (prevP->volume, P.volume)
-                                && anyVoiceActive();
+                                && anythingSounds();
 
    #if RDH_TEST_HOOKS
     if (releaseTraceOn)

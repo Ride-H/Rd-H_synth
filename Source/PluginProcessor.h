@@ -317,6 +317,7 @@ private:
     int           waitLimit    = 8820;   // 200 ms
     bool          zeroSwitchPending = false;   // prepareToPlay committed at zero: finish it in the next block
     bool anyVoiceActive() const noexcept;
+    bool anythingSounds() const noexcept;   // a voice, or what notes left in their filters and still rings
     void applyPresetSwitchGain (juce::AudioBuffer<float>&, SwitchState state) noexcept;
    #if RDH_TEST_HOOKS
     bool                releaseTraceOn = false;

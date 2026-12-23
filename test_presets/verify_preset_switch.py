@@ -14,6 +14,9 @@
      見逃さないため）。
   2. 発音していないときに同じプリセットを読み込み、すぐ次のノートを弾く。読み込まない場合と全く同じ出力に
      なること（無音のときは音量を下げずに即座に切り替える）。
+  3. ノコギリ波を 1 音鳴らしたまま、フィルターの設定が大きく違うプリセットに切り替える。切替から 0.25 秒のピークが、
+     切替の前のピークと、新しいプリセットだけで同じ音を弾いた描画のピークの、大きいほうの 2 倍（+6 dB）以下であること。
+     （以前のビルドは +17.8〜+40.8 dB。最大は +19.5 dBFS。）
 """
 import array
 import math
@@ -126,6 +129,30 @@ def main():
         heard = max(abs(v) for v in x0[load:]) if x0 else 0.0
         check(c0 == 0 and c1 == 0 and x1 == x0 and heard > 0.05,
               "a note right after a silent load starts as without the load (peak %.2f FS)" % heard)
+
+        print("== 3. a switch to other filter settings under a held note gives no loud sound (limit +6 dB)")
+
+        def slot(source, amount, cutoff, q=0.707):
+            return {"mod_slot0_enable": 1, "mod_slot0_source": source, "mod_slot0_dest": 1, "mod_slot0_curve": 0, "mod_slot0_amount": amount,
+                    "lfo1_wave": 0, "lfo1_rate": 5.0, "lfo1_depth": 1.0, "filterCutoff": cutoff, "filterResonance": q}
+
+        def env(amount, cutoff, q=0.707):
+            return {"filter_env_amount": amount, "filter_env_attack": 0.005, "filter_env_decay": 0.1, "filter_env_sustain": 1.0,
+                    "filterCutoff": cutoff, "filterResonance": q}
+
+        key = ["--midi2", "@50", "1", "noteon", "60", "100"]
+        for name, old, new in (("filter envelope +1 at 100 Hz -> -1 at 50 Hz", env(1.0, 100), env(-1.0, 50, 10.0)),
+                               ("nothing on the filter, 20 kHz -> the wheel, 60 Hz", {}, slot(4, 0.5, 60, 8.0)),
+                               ("LFO at 4 kHz -> filter envelope -0.5 at 200 Hz", slot(0, 0.5, 4000), env(-0.5, 200, 5.0)),
+                               ("the wheel at 8 kHz -> the wheel at 100 Hz", slot(4, -1.0, 8000), slot(4, 1.0, 100, 5.0))):
+            b = os.path.join(work, "b.rdhs")
+            write_preset(a, dict(BASE, waveType=1, volume=0.5, **old))
+            write_preset(b, dict(BASE, waveType=1, volume=0.5, **new))
+            (x, cx), (y, cy) = render(r, work, a, key, b), render(r, work, b, key)
+            ok = cx == 0 and cy == 0 and len(x) == SR and len(y) == SR and all(math.isfinite(v) for v in x + y)
+            before, alone, after = (max(abs(v) for v in s) for s in (x[:load], y, x[load:load + SR // 4])) if ok else (0.0, 0.0, 1e9)
+            check(ok and before > 0.05 and after <= 2.0 * max(before, alone),
+                  "%s: peak %.3f FS (before %.3f, the new preset by itself %.3f)" % (name, after, before, alone))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)

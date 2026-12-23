@@ -23,18 +23,24 @@
 #include "dsp/TwoPoleGlide.h"
 #include "dsp/Envelope.h"
 #include "dsp/LfoFilter.h"
+#include "dsp/FilterTails.h"
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <vector>
 
 //==============================================================================
-// The voice filter with access to its state, to hand a direct-form-I state back
-// to the transposed form after a coefficient move. No members are added.
+// The voice filter with access to its state: to hand a direct-form-I state back
+// to the transposed form after a coefficient move, and to read what a note
+// leaves in it. No members are added.
 class RdhIIRFilter : public juce::IIRFilter
 {
 public:
-    void setState (float s1, float s2) noexcept { v1 = s1; v2 = s2; }
+    void  setState (float s1, float s2) noexcept { v1 = s1; v2 = s2; }
+    float state1() const noexcept                { return v1; }
+    float state2() const noexcept                { return v2; }
+    bool  isEmpty() const noexcept               { return juce::exactlyEqual (v1, 0.0f) && juce::exactlyEqual (v2, 0.0f); }
 };
 
 // The legacy filter path's move, owned by the processor: log2 cutoff and log2
@@ -164,14 +170,9 @@ public:
             alignBaseCutoff();
         }
         // The filter envelope starts, or an LFO moves the filter: the note
-        // starts on the state-variable filter. With the filter envelope, a
-        // voice whose last note has ended starts from a cleared filter: what
-        // still rang there would step at the first sample. A stolen voice goes
-        // on from the sound it had.
+        // starts on the state-variable filter.
         fenvSvf = blockCtx->filterEnvOn && filterEnv.isMoving();
-        if (fenvSvf && filterLeftOver)
-            iirFilter[0].reset();
-        filterLeftOver = false;
+        startFilter (noteMatrix ? (double) eval.gain : 1.0);
         if (blockCtx->lfo != nullptr)
             captureLfoNotes();
         if (blockCtx->lfo != nullptr || fenvSvf)
@@ -236,6 +237,7 @@ public:
         }
         else
         {
+            takeFilterState();
             oscEnv.reset();
             pitchEnvelope.reset();
             filterEnv.reset();
@@ -265,6 +267,7 @@ public:
         // Voice stays alive while ANY envelope (OSC / FM ops / Noise) is active,
         // so long FM/Noise releases are not cut off (every envelope keeps the voice alive).
         ampCorrFresh = fenvCorrFresh = false;   // from here a note-off follows the first drawn sample
+        taken = {};   // no note has started where the last one ended: it stopped there
        #if RDH_TEST_HOOKS
         relTracePos = blockCtx->pos + startSample + numSamples;   // where a note-off after this call falls
        #endif
@@ -313,7 +316,7 @@ public:
         {
             if (renderMpeSegments (buffer, startSample, numSamples, sr, gainScale))
             {
-                filterLeftOver = true;   // an auto reduce fade ended the note
+                dropFilterState();   // an auto reduce fade ended the note, at gain 0: nothing is left to ring
                 return;
             }
         }
@@ -321,18 +324,21 @@ public:
         {
             if (renderRamping (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
             {
-                filterLeftOver = true;
+                dropFilterState();
                 return;
             }
         }
         else if (renderSamples (buffer, startSample, numSamples, startSample, sr, baseF, gainScale))
         {
-            filterLeftOver = true;
+            dropFilterState();
             return;
         }
 
         if (! anyEnvelopeActive())
+        {
+            takeFilterState();   // for a note that starts on this voice at the next sample
             finishNote (startSample + numSamples);
+        }
     }
 
     //==========================================================================
@@ -413,11 +419,15 @@ public:
             iirFilter[0].setCoefficients (juce::IIRCoefficients (dfC[0], dfC[1], dfC[2], 1.0, dfC[3], dfC[4]));
         filterMoving = false;
         lfoPath = dfLoad = dfNote = svfOn = fenvSvf = fenvHold = false;
+        taken = {};
     }
 
+    // Where a voice leaves its filter's ringing when a new note starts on it
+    // (nullptr: it is dropped).
+    void setFilterTails (rdh::synth::FilterTails* t) noexcept { filterTails = t; }
+
     // Preparing while no voice sounds (at an unchanged sample rate the
-    // synthesiser does not reach the voices): every correction ends, a filter
-    // move hands its state back.
+    // synthesiser does not reach the voices): every correction and move ends.
     void finishRampsKeepingState() noexcept
     {
         ampCorr.stop();
@@ -428,8 +438,17 @@ public:
         legPos = -1;
     }
 
+    // Other coefficients for a voice that does not sound: what its last note
+    // left in the filter belongs to the old ones and is dropped. (If that note
+    // ended with the last block, a note that starts with this one finds `taken`
+    // still: it does not go on with it.)
     void setFilterCoefficients (const juce::IIRCoefficients& c)
     {
+        if (! isVoiceActive() && ! filterHas (c, c))
+        {
+            emptyFilter();
+            taken.moving = true;
+        }
         for (auto& f : iirFilter) f.setCoefficients (c);
     }
 
@@ -480,7 +499,7 @@ public:
         }
         if (filterMoving)
             finishFilterMove();
-        for (auto& fl : iirFilter) fl.setCoefficients (c);
+        setFilterCoefficients (c);
     }
 
     // A filter parameter changed while the voice filter path is on (or the
@@ -716,10 +735,16 @@ public:
     void setFMOutputLevel    (float l) { fmEngine.setOutputLevel (l); }
     void setFMAlgorithmSet   (rdh::synth::FMEngine::AlgoSet s) { fmEngine.setAlgorithmSet (s); }
     void settleFMAlgorithmSetSwitch() noexcept                   { fmEngine.finishAlgoSetSwitch(); }
-    // A preset switch at zero output: clear the voice filter's state, so new
-    // coefficients far from the old ones (cutoff 20000 -> 300) do not ring
-    // into the fade-in.
-    void resetFilterState() noexcept                             { iirFilter[0].reset(); }
+    // A preset switch at zero output: the voice's filter starts again, empty
+    // and with the new coefficients from its next sample (the base cutoff at its
+    // target, taken at once). Filled with the old ones first, it would ring into
+    // the fade-in (cutoff 20000 -> 300).
+    void resetFilterState() noexcept
+    {
+        iirFilter[0].reset();
+        alignBaseCutoff();
+        filterSubCount = 0;
+    }
     void setFMAlgorithm      (int a)   { fmEngine.setAlgorithm (a); }
     void setFMFeedback       (float f) { fmEngine.setFeedback (f); }
     void setFMOperatorEg     (int idx, const rdh::synth::FMEngine::OperatorEgExtras& x)
@@ -1408,7 +1433,6 @@ private:
         pitchEnvelope.reset();
         fmEngine.reset();
         noiseGen.resetEnvelope();
-        filterLeftOver = true;
         clearCurrentNote();
     }
 
@@ -1450,6 +1474,8 @@ private:
         {
             filterMoving = true;
             dfWarm = 0;
+            if (iirFilter[0].isEmpty())   // a note's first sample: the history is empty too, nothing to collect
+                startEmptyMove();
             // The base cutoff of the coefficients in use: the normal path took it
             // with skip (64) at its last 64-sample boundary.
             voiceBase = cutoffSmoothed.getCurrentValue();
@@ -1457,6 +1483,20 @@ private:
         filterMoveLegacy = legacyKind;
         if (legacyKind)
             lfoPath = svfOn = fenvSvf = fenvHold = false;
+    }
+
+    // A move that begins on an empty filter runs as direct form I from its
+    // first sample, with the move's coefficients there.
+    void startEmptyMove() noexcept
+    {
+        const auto now = iirFilter[0].getCoefficients();
+        std::copy (now.coefficients, now.coefficients + 5, dfC);
+        dfX1 = dfX2 = dfY1 = dfY2 = 0.0f;
+        dfWarm = 2;
+        dfFirst = true;
+       #if RDH_TEST_HOOKS
+        traceFilterEvent (blockCtx->pos, "empty");
+       #endif
     }
 
     // From the coefficients in use to the legacy path's values by the voice's
@@ -1779,8 +1819,127 @@ private:
        #endif
     }
 
-    // Ends a move where it stands: the transposed form takes the direct form's
-    // state with the coefficients (the legacy path's exact ones, or those in use).
+    //==========================================================================
+    // What a note leaves in the voice's filter. The state is only ever used with
+    // the coefficients that made it: it is kept while they stay, and otherwise
+    // rings out by itself (FilterTails) or is dropped, but never converted to
+    // other coefficients.
+    bool filterHas (const juce::IIRCoefficients& a, const juce::IIRCoefficients& b) const noexcept   // these, or ones between the two
+    {
+        const auto now = iirFilter[0].getCoefficients();
+        for (int i = 0; i < 5; ++i)
+        {
+            const auto [lo, hi] = std::minmax (a.coefficients[i], b.coefficients[i]);
+            if (! (now.coefficients[i] >= lo && now.coefficients[i] <= hi))
+                return false;
+        }
+        return true;
+    }
+
+    void emptyFilter() noexcept
+    {
+       #if RDH_TEST_HOOKS
+        if (! iirFilter[0].isEmpty())
+            traceFilterEvent (blockCtx->pos, "drop");
+       #endif
+        iirFilter[0].reset();
+    }
+
+    void dropFilterState() noexcept
+    {
+        taken = {};
+        emptyFilter();
+    }
+
+    // Whether the new note's filter begins with the coefficients the voice's
+    // filter has and nothing moves them. On the voice filter path: the
+    // coefficients that its first sample will set.
+    bool goesOnWithFilter() const noexcept
+    {
+        if (blockCtx->lfo != nullptr || fenvSvf)
+            return false;
+        if (! voiceFilterPath)
+            return ! blockCtx->legacyMoving;
+        auto env  = filterEnv;
+        auto base = cutoffSmoothed;
+        const double sr = getSampleRate();
+        const float f = base.skip (64), fenv = env.getNextSample();
+        const auto own = [&] (float e)
+        {
+            return juce::IIRCoefficients::makeLowPass (
+                sr, juce::jlimit (20.0f, (float) (sr * 0.49), f * std::exp2f (e * filterEnvAmount * 7.0f)), resoTarget);
+        };
+        // At the amount's zero detent the raw amount is not 0 and still turns
+        // the cutoff by a rounding step or two, by where the envelope stands:
+        // the last note's coefficients are those of some value from 0 to 1.
+        return blockCtx->filterEnvOn ? filterHas (own (fenv), own (fenv)) : filterHas (own (0.0f), own (1.0f));
+    }
+
+    // A note start: the voice's filter still holds what its last note left. A
+    // note that begins with other or moving coefficients, or with another gain
+    // than the filter was last heard with (the gain comes after the filter),
+    // starts from an empty filter, as on a voice that has never sounded. What a
+    // note left that is taken over, or that has ended at this very sample, rings
+    // out by itself; what one left that ended earlier is dropped.
+    void startFilter (double newGain) noexcept
+    {
+        const double heardWith = taken.live ? taken.gain : noteGainOn ? (double) noteGain : 1.0;
+        if (taken.moving || ! juce::exactlyEqual (heardWith, newGain) || ! goesOnWithFilter())
+        {
+            if (taken.live && filterTails != nullptr)
+            {
+                filterTails->add (taken.a1, taken.a2, taken.y0, taken.y1);
+               #if RDH_TEST_HOOKS
+                traceFilterEvent (blockCtx->pos, "tail");
+               #endif
+            }
+            emptyFilter();
+        }
+        taken = {};
+    }
+
+    // A hard stop or a note's end, before anything is reset: the next two
+    // outputs of the sounding voice's filter without input, in the form it has
+    // now, with the voice's gain. They are for a note that starts on the voice
+    // at the very next sample (startFilter); without one they are dropped (the
+    // next call, an auto reduce fade's end, a new sample rate).
+    RDH_NOINLINE void takeFilterState() noexcept
+    {
+        taken = {};
+        if (! isVoiceActive())
+            return;
+        double y0 = 0.0, y1 = 0.0;
+        if (svfOn)
+        {
+            double c[5];
+            rdh::synth::LfoSvf::biquad (svfC, c);
+            taken.a1 = c[3];
+            taken.a2 = c[4];
+            lfoSvf.ringing (svfC, y0, y1);
+        }
+        else
+        {
+            // The transposed form's state, or the one that continues the
+            // direct form I: its first output is s1, the next s2 - a1 s1.
+            const bool direct = filterMoving && dfWarm >= 2;
+            const auto now = iirFilter[0].getCoefficients();
+            const float* c = direct ? dfC : now.coefficients;
+            taken.a1 = c[3];
+            taken.a2 = c[4];
+            const double s1 = direct ? (double) c[1] * dfX1 + (double) c[2] * dfX2 - taken.a1 * dfY1 - taken.a2 * dfY2 : (double) iirFilter[0].state1();
+            const double s2 = direct ? (double) c[2] * dfX1 - taken.a2 * dfY1 : (double) iirFilter[0].state2();
+            y0 = s1;
+            y1 = s2 - taken.a1 * s1;
+        }
+        taken.gain = (noteGainOn ? (double) noteGain : 1.0) * (fadeLeft > 0 ? (double) fadeGain[(size_t) fadeLeft] : 1.0);
+        taken.y0 = taken.gain * y0;
+        taken.y1 = taken.gain * y1;
+        taken.live = true;
+        taken.moving = filterMoving;
+    }
+
+    // Ends a move whose note is over: the filter is left empty, on the legacy
+    // path with the exact coefficients the move was going to.
     void finishFilterMove() noexcept
     {
         lfoPath = dfLoad = dfNote = svfOn = fenvSvf = fenvHold = false;
@@ -1790,17 +1949,12 @@ private:
         corrF.stop();
         corrQ.stop();
         fineUntil = moveUntil = 0;
-        if (dfWarm < 2)
-        {
-            if (filterMoveLegacy)
-                for (auto& fl : iirFilter) fl.setCoefficients (legFinal());
-            return;
-        }
         if (filterMoveLegacy)
-            iirFilter[0].setCoefficients (legFinal());
-        else
-            iirFilter[0].setCoefficients (juce::IIRCoefficients (dfC[0], dfC[1], dfC[2], 1.0, dfC[3], dfC[4]));
-        handBackState();
+            for (auto& fl : iirFilter) fl.setCoefficients (legFinal());
+       #if RDH_TEST_HOOKS
+        traceFilterEvent (blockCtx->pos, "drop");
+       #endif
+        iirFilter[0].reset();
     }
 
     void handBackState() noexcept
@@ -2233,9 +2387,8 @@ private:
     // The filter envelope moves the filter (the same filter without or with an
     // LFO); the next sample is a note's first one (with dfLoad); the next update
     // is where the position has none of these bits (7, or 3 / 1 in a fast stage).
-    // A held start (see renderHeld), its first sample to come, its update step;
-    // the voice's last note has ended and left its filter ringing.
-    bool fenvSvf = false, dfNote = false, fenvHold = false, heldFirst = false, filterLeftOver = false;
+    // A held start (see renderHeld), its first sample to come, its update step.
+    bool fenvSvf = false, dfNote = false, fenvHold = false, heldFirst = false;
     std::uint8_t heldStep = 16;
     int  svfMask = 7;
     // The old settings' filter values at the block's first multiple of 16, and
@@ -2243,6 +2396,17 @@ private:
     bool   joinHave = false;
     float  joinF = 0.0f, joinQ = 0.0f, fenvAmountWas = 0.0f;
     double joinS2F = 0.0, joinS2Q = 0.0;
+    // What a hard stop or a note's end found in the filter (takeFilterState), for
+    // a note that starts there: whether there was a sounding note and whether a
+    // move was under way, the coefficients, the next two outputs, the gain they
+    // were heard with.
+    struct TakenFilter
+    {
+        bool   live = false, moving = false;
+        double a1 = 0.0, a2 = 0.0, y0 = 0.0, y1 = 0.0, gain = 1.0;
+    };
+    TakenFilter taken;
+    rdh::synth::FilterTails* filterTails = nullptr;
    #if RDH_TEST_HOOKS
     juce::String* lfoTraceSink = nullptr;
     int           lfoTraceVoice = 0;

@@ -32,6 +32,7 @@
 #include <JuceHeader.h>
 #include "SynthVoice.h"
 #include "MpeState.h"
+#include "dsp/FilterTails.h"
 #include <array>
 #include <cstdint>
 
@@ -112,6 +113,18 @@ public:
             voiceAt (i)->setMpeContext ({ &mpe, &mpeStart });
     }
 
+    // Once, after the voices are added (message thread): where a voice leaves
+    // its filter's ringing when a new note starts on it.
+    void attachFilterTails() noexcept
+    {
+        for (int i = 0; i < voices.size(); ++i)
+            voiceAt (i)->setFilterTails (&filterTails);
+    }
+
+    // At a new sample rate, and at a switch at zero output.
+    void clearFilterTails() noexcept      { filterTails.clear(); }
+    bool filterTailsRing() const noexcept { return ! filterTails.empty(); }
+
     // Audio thread, block start: the mpe_enable and mpe_bend_range parameters.
     // Switching releases every note (tail-off) and resets the MPE state; a new
     // bend range drops any per-note range a member RPN 0 set.
@@ -181,6 +194,13 @@ public:
     }
 
 protected:
+    using juce::Synthesiser::renderVoices;
+    void renderVoices (juce::AudioBuffer<float>& buffer, int startSample, int numSamples) override
+    {
+        juce::Synthesiser::renderVoices (buffer, startSample, numSamples);
+        filterTails.render (buffer, startSample, numSamples);
+    }
+
     void handleMidiEvent (const juce::MidiMessage& m) override
     {
         const int ch = m.getChannel();
@@ -588,6 +608,7 @@ private:
     }
 
     int voiceLimit = kMaxVoices;
+    rdh::synth::FilterTails filterTails;
 
     bool                     mpeOn    = false;
     int                      mpeRange = rdh::synth::MpeZone::kDefaultPerNoteRange;

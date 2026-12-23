@@ -24,6 +24,13 @@ LFO 1（サイン）をカットオフかレゾナンスに掛ける。float32 �
      カットオフ 1000 → 1100 に変えたとき（LFO がカットオフを動かす音と、レゾナンスを動かす音）と、サインの LFO の速さを
      5 → 15 Hz に変えるのと同じブロックでカットオフ 1000 → 1100 に変えたとき（比べる相手は、速さだけを変えた描画）も、
      + 3 dB 以下であること（以前のビルドは +16.1・+7.0・+6.6 dB）。
+  7. 前の音がフィルターに残した物が、次の音で大きな音にならないこと。
+     - 16 音を鳴らしたまま 17 音目を弾き、一番古い音のボイスを奪う: 矩形の LFO がカットオフを跳ばす 1〜32 サンプル前、カット
+       オフのつまみを大きく上げた直後、モジュレーションホイールでカットオフを上げた直後。奪われる音を抜いた同じ演奏との差の、
+       17 音目から 50 ms の最大（奪われた音が残した物）が、奪われる音そのもののピーク + 6 dB 以下であること
+       （以前のビルドは +26〜+55 dB）。
+     - 1 音ずつの演奏: 前の音が終わったボイスで、LFO がカットオフを動かす次の音を弾くと、その音だけを弾いた描画と
+       サンプルまで一致すること（以前のビルドは +2.2・+5.7 dBFS、1 音だけなら -11.1・-16.8 dBFS）。
   どの描画も、0.3〜1.3 s の出力のピークが -20 dBFS 以上であること（音が出ている）。1 と 2 の描画は、同じブロックの長さの
   LFO を使わない描画との差の最大が下限以上であること（LFO が効く深さ。量 1.0・8 Hz は -10 dBFS、量 0.5・2 Hz は
   -25 dBFS、レゾナンスは -18.5 dBFS。深さを半分にすると 9〜14 dB 下がって落ちる）。
@@ -82,6 +89,24 @@ def render(r, work, overrides, block, extra=()):
     if os.path.exists(raw):
         os.remove(raw)
     return list(data[0::2]), p.returncode
+
+
+def play(r, work, overrides, events, n, sr, block):
+    """n samples of the left channel with these settings and events, or None."""
+    preset, raw = os.path.join(work, "p.rdhs"), os.path.join(work, "out.f32")
+    write_preset(preset, dict(BASE, **overrides))
+    p = subprocess.run([r, preset, os.devnull, "--secs", repr((n + 0.5) / sr), "--sr", str(sr), "--block", str(block), "--raw-f32", raw]
+                       + [str(e) for e in events], capture_output=True, text=True)
+    data = array.array("f")
+    if os.path.exists(raw):
+        with open(raw, "rb") as f:
+            data.frombytes(f.read())
+        os.remove(raw)
+    return list(data[0::2]) if p.returncode == 0 and len(data) == 2 * n else None
+
+
+def notes(at, keys, on=True):
+    return [e for k in keys for e in ("--midi2", "@%d" % at, 1, "noteon" if on else "noteoff", k, 100 if on else 0)]
 
 
 def biquad(x, s):
@@ -200,6 +225,52 @@ def main():
             knob("start of a note, LFO on the %s, cutoff 1000 -> 1100" % name, ov, 366, 2196, "filterCutoff", 1000.0, 1100.0)
         ov = dict(lfo(5.0, 0.4), filterResonance=5.0, **dict(env, filter_env_attack=0.005, filter_env_decay=2.0, filter_env_sustain=0.3))
         knob("LFO (sine) 5 -> 15 Hz in the same block, cutoff 1000 -> 1100", ov, 279, 79 * 279, "filterCutoff", 1000.0, 1100.0, ("lfo1_rate", 15.0))
+
+        print("== 7. what the last note left in a voice's filter does not get loud in the next note")
+
+        def taken(name, ov, sr, at, key, events=lambda n: []):
+            """A 17th note at `at` takes over the oldest of 16 (neither the highest nor the lowest)."""
+            n, w, first, rest = at + sr // 10, sr // 20, [58], [k for k in range(48, 80, 2) if k != 58]
+            x, y, v = (play(r, work, ov, events(n) + e, n, sr, 512) for e in (
+                notes(100, first) + notes(200, rest) + notes(at, [key]), notes(200, rest) + notes(at, [key]), notes(100, first)))
+            if x is None or y is None or v is None:
+                ok, text = False, "render failed or not finite"
+            else:
+                left, own = db(max(abs(p - q) for p, q in zip(x[at:at + w], y[at:at + w]))), db(max(abs(p) for p in v[at - w:at + w]))
+                ok = left <= own + 6.0 and own >= -30.0
+                text = "left %.1f dBFS, the note itself %.1f dBFS (limit +6 dB over it: %+.1f), output peak %.1f dBFS" % (
+                    left, own, left - own, db(max(abs(p) for p in x[at:at + w])))
+            print(("  ok   " if ok else "  FAIL ") + "%s: %s" % (name, text), flush=True)
+            if not ok:
+                fails.append(name)
+
+        env = {"filter_env_amount": -0.5, "filter_env_attack": 0.1, "filter_env_decay": 0.3, "filter_env_sustain": 0.5}
+        jump = int(math.ceil(4 * 48000 / 4.06 / 2))                # the 4th jump of the square
+        for wave, d in ((0, 1), (0, 32), (1, 8)):
+            taken("%s, LFO -> cutoff, %d samples before its jump" % (("sine", "saw")[wave], d),
+                  dict(lfo(4.06, -0.5), lfo1_wave=3, waveType=wave, filterCutoff=8000.0, filterResonance=2.0, **env), 48000, jump - d, 85)
+        for low, high, q, d in ((103, 16471, 5.0, 7), (124, 17030, 2.0, 100)):
+            taken("cutoff %d -> %d (Q %g) %d samples before" % (low, high, q, d), dict(filterCutoff=low, filterResonance=q), SR, 40 * 512 + d, 85,
+                  lambda n: ["--event", "%.15f" % ((40 * 512 + 0.5) / (n + 0.5)), "filterCutoff", high])
+        env.update(filter_env_attack=0.005, filter_env_decay=0.1, filter_env_sustain=0.3)
+        for cutoff, q, key in ((2751, 5.0, 73), (2300, 2.0, 85)):
+            taken("the wheel 0 -> 127 on the cutoff (%d, Q %g), then a note with the filter envelope" % (cutoff, q),
+                  dict(filterCutoff=cutoff, filterResonance=q, mod_slot2_enable=1, mod_slot2_source=4, mod_slot2_dest=1, mod_slot2_curve=0,
+                       mod_slot2_amount=1.0, **env), SR, 40 * 512, key,
+                  lambda n: ["--midi2", "@50", 1, "cc", 1, 0, "--midi2", "@%d" % (40 * 512 - 712), 1, "cc", 1, 127])
+        for cutoff, q, amount, rate, release, gap, d, k1, k2, wave in ((2203, 6.14, 0.91, 11.71, 0.1, 10288, 16, 65, 56, 1),
+                                                                       (8140, 2.28, 1.0, 8.15, 0.01, 14060, 17, 63, 54, 0)):
+            at = int(math.ceil(11 * SR / rate / 2)) - d            # before the 11th jump of the square
+            off, n = at - gap - int(release * SR) - 40, at + SR // 10
+            ov = dict(lfo(rate, amount), lfo1_wave=3, waveType=wave, filterCutoff=cutoff, filterResonance=q, release=release)
+            x, y = (play(r, work, ov, e + notes(at, [k2]), n, SR, 64) for e in (notes(100, [k1]) + notes(off, [k1], False), []))
+            name = "one note after another, LFO -> cutoff (%d, Q %g)" % (cutoff, q)
+            ok = x is not None and y is not None and x[at:] == y[at:] and max(abs(p) for p in y[at:]) >= 0.03 and max(abs(p) for p in x[:off]) >= 0.03
+            text = "render failed or not finite" if x is None or y is None else "difference from the note alone %.1f dBFS, output peak %.1f dBFS (the note alone %.1f)" % (
+                db(max(abs(p - q) for p, q in zip(x[at:], y[at:]))), db(max(abs(p) for p in x[at:])), db(max(abs(p) for p in y[at:])))
+            print(("  ok   " if ok else "  FAIL ") + "%s: %s" % (name, text), flush=True)
+            if not ok:
+                fails.append(name)
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)
