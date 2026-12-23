@@ -81,7 +81,7 @@ public:
     void noteOnHot (float vel, double phaseIncrement, float keyScaleFac, float level) noexcept
     {
         velocity       = vel;
-        phaseInc       = phaseIncrement;
+        setPhaseInc (phaseIncrement);
         keyScaleFactor = keyScaleFac;
         levelVal       = level;
         levelKey       = levelVal * keyScaleFactor;   // bit-exact: level * keyScale
@@ -95,7 +95,7 @@ public:
     void noteOnHotNoEnv (float vel, double phaseIncrement, float keyScaleFac, float level) noexcept
     {
         velocity       = vel;
-        phaseInc       = phaseIncrement;
+        setPhaseInc (phaseIncrement);
         keyScaleFactor = keyScaleFac;
         levelVal       = level;
         levelKey       = levelVal * keyScaleFactor;
@@ -111,9 +111,6 @@ public:
             adsr.getNextSample();
     }
 
-    // Auto reduce: rescales the increment by a power of two (exact).
-    void scalePhaseInc (double f) noexcept { phaseInc *= f; }
-
     void noteOff() { adsr.noteOff(); }
     void reset()   { adsr.reset(); phase = 0.0; prevOut1 = prevOut2 = 0.0f; }
     bool isActive() const { return adsr.isActive(); }
@@ -121,7 +118,12 @@ public:
 
     // Block-rate pitch/ratio modulation writes the scaled
     // increment; hot layout unchanged. Same audio thread as process() — no race.
-    void setPhaseInc (double inc) noexcept { phaseInc = inc; }
+    // Only its fraction is kept (exact; below 1 the increment itself): a sine is
+    // the same after whole cycles, and the one subtraction in advancePhase()
+    // then keeps the phase in [0, 1). A high note at a high ratio steps by more
+    // than a cycle, and a phase that grows loses its fraction in process()'s
+    // single precision.
+    void setPhaseInc (double inc) noexcept { phaseInc = inc - std::floor (inc); }
 
     float prevAvg() const noexcept { return (prevOut1 + prevOut2) * 0.5f; }
 
@@ -256,8 +258,9 @@ public:
         const double f = (double) osRatio / (double) r;
         for (size_t i = 0; i < (size_t) MAX_OPERATORS; ++i)
         {
-            ops[i].scalePhaseInc (f);
             opCold[i].baseInc *= f;
+            opCold[i].inc     *= f;
+            ops[i].setPhaseInc (opCold[i].inc);
         }
         osRatio  = r;
         envSteps = naturalOsRatio / r;
@@ -285,6 +288,7 @@ public:
             const double inc        = baseHz * (double) p.ratio * det / osRate;
             const float  keyScale   = juce::jmax (0.0f, 1.0f - p.keyScale * ks);
             c.baseInc = inc;   // modulation base for setPitchRatioFactors
+            c.inc     = inc;
             if (egMode == EgMode::Adsr)
             {
                 ops[(size_t) i].noteOnHot (velScaled, inc, keyScale, p.level);
@@ -401,9 +405,11 @@ public:
     void setPitchRatioFactors (float pitchFactor, const float* ratioFactorPerOp) noexcept
     {
         for (int i = 0; i < activeOpCount; ++i)
-            ops[(size_t) i].setPhaseInc (opCold[(size_t) i].baseInc
-                                         * (double) pitchFactor
-                                         * (double) ratioFactorPerOp[i]);
+        {
+            OperatorCold& c = opCold[(size_t) i];
+            c.inc = c.baseInc * (double) pitchFactor * (double) ratioFactorPerOp[i];
+            ops[(size_t) i].setPhaseInc (c.inc);
+        }
     }
 
     // Called every block, before setAlgorithm(); repeated calls with the same
@@ -762,6 +768,7 @@ private:
         OperatorParams params;
         float lastA = -1.0f, lastD = -1.0f, lastS = -1.0f, lastR = -1.0f; // ADSR change-guard cache
         double baseInc = 0.0; // noteOn increment, modulation base (cold — hot layout unchanged)
+        double inc     = 0.0; // the increment in use, with the whole cycles that the operator leaves out
     };
     std::array<OperatorCold, MAX_OPERATORS> opCold;
     std::array<std::array<bool, MAX_OPERATORS>, MAX_OPERATORS> algorithm {}; // [mod][carrier]
