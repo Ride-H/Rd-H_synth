@@ -122,8 +122,8 @@
                          each voice's MPE state.
     --count-alloc      : (test builds) print "ALLOC process_block=<n>", the
                          number of heap allocations (malloc / calloc / realloc /
-                         new, via the default malloc zone) made inside
-                         processBlock.
+                         new / aligned) made inside processBlock. Fails when the
+                         system does not report one of these.
     Preset switching (test builds). --preload and --midload are marked as
     preset loads, as the plugin's preset dialog does. The loads below happen
     at the first block from 30% of the length (as --midload, without the reload):
@@ -225,68 +225,60 @@
 #if RDH_TEST_HOOKS
  #include <atomic>
  #include <cstdint>
- #include <malloc/malloc.h>
- #include <sys/mman.h>
- #include <unistd.h>
+ #include <cstdlib>
+ #include <new>
+ #include <pthread.h>
 
-// --count-alloc: wraps the default malloc zone, through which malloc, calloc,
-// realloc, operator new and JUCE's HeapBlock all allocate. Only allocations
-// made while a CountScope is alive (inside processBlock) are counted.
+// --count-alloc: libmalloc reports every allocation to malloc_logger, the hook
+// of its own stack logging. (Replacing the functions of the default malloc zone
+// is not enough: malloc and operator new do not go through them on every system.)
+extern "C" void (*malloc_logger) (std::uint32_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uint32_t);
+
 namespace rdh_alloc
 {
     std::atomic<long long> count { 0 };
-    thread_local bool counting = false;
-    malloc_zone_t original {};
+    std::atomic<pthread_t> thread { nullptr };   // the one inside a CountScope
 
-    inline void note() noexcept
+    // `type`: bit 2 for an allocation, bit 4 for a release, both for a realloc.
+    static void logged (std::uint32_t type, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uintptr_t, std::uint32_t)
     {
-        if (counting)
+        if ((type & 2u) != 0 && thread.load (std::memory_order_relaxed) == pthread_self())
             count.fetch_add (1, std::memory_order_relaxed);
     }
 
-    static void* zoneMalloc   (malloc_zone_t* z, size_t n)                    { note(); return original.malloc (z, n); }
-    static void* zoneCalloc   (malloc_zone_t* z, size_t num, size_t n)        { note(); return original.calloc (z, num, n); }
-    static void* zoneValloc   (malloc_zone_t* z, size_t n)                    { note(); return original.valloc (z, n); }
-    static void* zoneRealloc  (malloc_zone_t* z, void* p, size_t n)           { note(); return original.realloc (z, p, n); }
-    static void* zoneMemalign (malloc_zone_t* z, size_t align, size_t n)      { note(); return original.memalign (z, align, n); }
-    static unsigned zoneBatchMalloc (malloc_zone_t* z, size_t n, void** out, unsigned num)
-    {
-        note();
-        return original.batch_malloc (z, n, out, num);
-    }
-
-    // Swaps the default zone's allocation functions for counting wrappers
-    // (the zone structure is read-only, so its page is made writable for the
-    // swap). Returns false if that fails; then nothing is counted.
-    static bool install() noexcept
-    {
-        auto* zone = malloc_default_zone();
-        if (zone == nullptr || zone->malloc == nullptr)
-            return false;
-        original = *zone;
-        const auto page  = (std::uintptr_t) sysconf (_SC_PAGESIZE);
-        const auto first = (std::uintptr_t) zone & ~(page - 1);
-        const auto last  = ((std::uintptr_t) zone + sizeof (malloc_zone_t) + page - 1) & ~(page - 1);
-        if (mprotect ((void*) first, last - first, PROT_READ | PROT_WRITE) != 0)
-            return false;
-        zone->malloc  = zoneMalloc;
-        zone->calloc  = zoneCalloc;
-        zone->valloc  = zoneValloc;
-        zone->realloc = zoneRealloc;
-        if (zone->version >= 5 && original.memalign != nullptr)
-            zone->memalign = zoneMemalign;
-        if (original.batch_malloc != nullptr)
-            zone->batch_malloc = zoneBatchMalloc;
-        mprotect ((void*) first, last - first, PROT_READ);
-        return true;
-    }
-
+    // What this thread allocates while the scope is alive (around processBlock) is counted.
     struct CountScope
     {
-        explicit CountScope (bool on) noexcept : active (on) { if (active) counting = true; }
-        ~CountScope() { if (active) counting = false; }
+        explicit CountScope (bool on) noexcept : active (on) { if (active) thread = pthread_self(); }
+        ~CountScope() { if (active) thread = nullptr; }
         bool active;
     };
+
+    // Sets the hook and tries it. False unless every way to allocate is seen:
+    // a count of 0 would mean nothing.
+    static bool install()
+    {
+        malloc_logger = logged;
+        const volatile std::size_t n = 100;   // volatile: the compiler leaves no call out
+        void* volatile p = nullptr;
+        const auto seen = [] (auto&& allocate)
+        {
+            const auto before = count.load();
+            { const CountScope scope (true); allocate(); }
+            return count.load() > before;
+        };
+        bool ok = seen ([&] { p = std::malloc (n); });
+        ok = seen ([&] { p = std::realloc (p, n * 50); }) && ok;
+        std::free (p);
+        ok = seen ([&] { p = std::calloc (n, 2); }) && ok;
+        std::free (p);
+        ok = seen ([&] { p = ::operator new (n); }) && ok;
+        ::operator delete (p);
+        ok = seen ([&] { p = ::operator new (n, std::align_val_t (64)); }) && ok;
+        ::operator delete (p, std::align_val_t (64));
+        count = 0;
+        return ok;
+    }
 }
 #endif
 
@@ -557,7 +549,7 @@ int main (int argc, char* argv[])
     const bool   forceSegments = args.containsOption ("--force-segments");
     const bool   countAlloc = args.containsOption ("--count-alloc");
    #if RDH_TEST_HOOKS
-    if (countAlloc && ! rdh_alloc::install()) { std::cerr << "--count-alloc: cannot wrap the default malloc zone\n"; return 1; }
+    if (countAlloc && ! rdh_alloc::install()) { std::cerr << "--count-alloc: this system does not report every allocation\n"; return 1; }
    #else
     if (countAlloc) { std::cerr << "--count-alloc needs a test build (RDH_TEST_HOOKS)\n"; return 1; }
     if (forceSegments) { std::cerr << "--force-segments needs a test build (RDH_TEST_HOOKS)\n"; return 1; }
