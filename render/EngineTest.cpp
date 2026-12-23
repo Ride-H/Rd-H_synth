@@ -62,6 +62,7 @@ namespace
         float out  = 0.5f;
         std::array<float, 6> level { 0.35f, 0.3f, 0.25f, 0.2f, 0.2f, 0.15f };
         std::array<float, 6> ratio { 1.0f, 2.0f, 3.0f, 1.5f, 4.0f, 2.5f };
+        float hz   = 261.6256f;
         juce::String name;
     };
 
@@ -118,11 +119,11 @@ namespace
         const int    total = (int) (10.0 * sr), switchAt = (int) (0.25 * sr),
                      backAt = (int) (0.5 * sr), offAt = (int) (8.0 * sr), block = 512;
         FMEngine a, b;
-        for (auto* e : { &a, &b }) { e->prepare (sr); configure (*e, s); e->noteOn (0.8f, 261.6256f); }
+        for (auto* e : { &a, &b }) { e->prepare (sr); configure (*e, s); e->noteOn (0.8f, s.hz); }
 
         const int nOps = s.dx7 ? 6 : 4;
-        double maxPhase = 0.0;
-        bool envSame = true, countsOk = true, ratioOk = true;
+        double maxPhase = 0.0, maxStep = 0.0;
+        bool envSame = true, countsOk = true, ratioOk = true, inRange = true;
         std::array<std::uint64_t, 6> lastA {}, lastB {};
         for (int n = 0; n < total; ++n)
         {
@@ -146,6 +147,11 @@ namespace
                 lastA[(size_t) i] = oa.probeCalls;
                 lastB[(size_t) i] = ob.probeCalls;
                 maxPhase = std::max (maxPhase, wrapDiff (oa.getPhase(), ob.getPhase()));
+                // The step itself as well: one that is off by 1 / ratio of a cycle adds up to whole
+                // cycles in a base sample, which the phases above cannot show.
+                maxStep = std::max (maxStep, wrapDiff (oa.getPhaseInc(), ob.getPhaseInc() * 4.0 / want));
+                for (double p : { oa.getPhase(), ob.getPhase() })
+                    inRange = inRange && p >= 0.0 && p < 1.0;
             }
         }
         const auto tag = s.name + (mod ? " mod" : "") + " cap" + juce::String (cap) + (recover ? " +back" : "");
@@ -153,6 +159,8 @@ namespace
         check (countsOk, "(i) " + tag + ": processed samples per base sample = the ratio in use");
         check (ratioOk,  "(i) " + tag + ": ratio in use");
         check (maxPhase <= 1.0e-9, "(i) " + tag + ": phase within 1e-9 cycles (max " + sci (maxPhase) + ")");
+        check (inRange,  "(i) " + tag + ": every phase in [0, 1)");
+        check (maxStep <= 1.0e-12, "(i) " + tag + ": every step fits the ratio in use (max " + sci (maxStep) + ")");
         info ("(i) " + tag + ": max phase difference " + sci (maxPhase) + " cycles");
     }
 
@@ -292,6 +300,17 @@ int main()
     testSwitch (dx1, true, 1, false);
     testSwitch (v20, true, 2, true);
     testSwitch (dx4, false, 2, true);
+
+    // Operators that step by 0.9 to 2.3 cycles per oversampled sample (note 127).
+    Setup high; high.name = "v20 above the rate"; high.algo = 1; high.hz = 12543.854f;
+    high.ratio = { 32.0f, 29.0f, 23.0f, 17.0f, 13.0f, 19.0f };
+    Setup highDx = high; highDx.name = "dx7 above the rate"; highDx.dx7 = true;
+    for (const auto* s : { &high, &highDx })
+        for (bool mod : { false, true })
+        {
+            testSwitch (*s, mod, 1, false);
+            testSwitch (*s, mod, 2, true);
+        }
 
     testNewNote (v20, v20, false, "v20");
     testNewNote (v20, v20, true,  "v20 mod");

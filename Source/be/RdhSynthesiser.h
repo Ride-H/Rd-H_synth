@@ -4,7 +4,8 @@
     juce::Synthesiser with a voice limit for the CPU auto reduce, and MPE.
 
     Voice limit. At the full voice count every call goes to juce::Synthesiser
-    unchanged. Below it:
+    unchanged, except that the voice to take over is found without allocating
+    memory (findVoiceToSteal; the same voice). Below it:
       - "sounding" voices are the active ones that are not fading out;
       - lowering the limit fades out the sounding voices over it;
       - a note-on with the sounding voices at the limit fades out one of them
@@ -361,6 +362,48 @@ private:
                 best = i;
         }
         return released >= 0 ? released : held;
+    }
+
+    // With all 16 voices sounding: the voice juce::Synthesiser would take, but
+    // found without its list of candidates, which is freed and allocated anew
+    // at every call. In this order: the oldest with the same pitch, released,
+    // sounding only because of a pedal, any. The lowest and the highest note
+    // that are not released come last.
+    juce::SynthesiserVoice* findVoiceToSteal (juce::SynthesiserSound* sound, int /*midiChannel*/, int midiNote) const override
+    {
+        juce::SynthesiserVoice* low = nullptr;
+        juce::SynthesiserVoice* top = nullptr;
+        for (auto* v : voices)
+        {
+            if (! v->canPlaySound (sound) || v->isPlayingButReleased())
+                continue;
+            if (low == nullptr || v->getCurrentlyPlayingNote() < low->getCurrentlyPlayingNote())
+                low = v;
+            if (top == nullptr || v->getCurrentlyPlayingNote() > top->getCurrentlyPlayingNote())
+                top = v;
+        }
+        if (top == low)
+            top = nullptr;
+
+        const auto oldest = [this, sound] (auto&& fits) -> juce::SynthesiserVoice*
+        {
+            juce::SynthesiserVoice* found = nullptr;
+            for (auto* v : voices)
+                if (v->canPlaySound (sound) && fits (*v) && (found == nullptr || v->wasStartedBefore (*found)))
+                    found = v;
+            return found;
+        };
+        const auto inner = [low, top] (const juce::SynthesiserVoice& v) { return &v != low && &v != top; };
+
+        if (auto* v = oldest ([midiNote] (const auto& x) { return x.getCurrentlyPlayingNote() == midiNote; }))
+            return v;
+        if (auto* v = oldest ([&inner] (const auto& x) { return inner (x) && x.isPlayingButReleased(); }))
+            return v;
+        if (auto* v = oldest ([&inner] (const auto& x) { return inner (x) && ! x.isKeyDown(); }))
+            return v;
+        if (auto* v = oldest (inner))
+            return v;
+        return top != nullptr ? top : low;
     }
 
     juce::SynthesiserVoice* freeOrFadingVoice (juce::SynthesiserSound* sound) const noexcept

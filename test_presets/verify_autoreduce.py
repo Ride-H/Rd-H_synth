@@ -22,10 +22,14 @@ OS 比・フェード)と、float32 の生出力で次を確かめる。標準�
   8. 戻した直後に再び重くなると待ち時間が 5 → 10 → 20 秒と延び、3 回目で自動の
      回復を止める
   9. 同じサンプルレートで準備し直すと段 0 に戻り、全ボイスの OS 比が元に戻る
+ 10. 軽減していないとき(16 声)に 17 音目から先のノートが使うボイス: 同じ高さの音、
+     離した音、ペダルだけで伸びている音、最も古い音の順(最も低い音と最も高い音は
+     残す)。processBlock の中でメモリを確保しない
 """
 import hashlib
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -193,6 +197,31 @@ def main():
                        + ["--event", at(25 * 512, total), "reprepare", "-"])
     b25 = next((x for x in traces(out) if x["b"] == 25), {})
     check(code == 0 and b25.get("stage") == 0 and b25.get("os") == "4" * 16, "再準備で段 0・全ボイスの OS 比が 4")
+
+    # 10. ボイス 0 が最も高い音、1 が最も低い音、2〜15 がその間を下から順に。5 ブロックごとに 1 音ずつ足す。
+    def block(b):
+        return "@%d" % (b * 512)
+    args = ["--secs", 1, "--trace-stage", "--count-alloc"]
+    for i, note in enumerate([85, 40] + [43 + 3 * k for k in range(14)]):
+        args += ["--midi2", "@%d" % (i * 16), 1, "noteon", note, 100]
+    # (ブロック, その前に送る物, チャンネル, ノート, 使うボイス, 理由)
+    steps = [(10, [], 1, 62, 2, "最も古い音(最も高い音と最も低い音は残す)"),
+             (15, [], 2, 55, 6, "同じ高さの音(別のチャンネル)"),
+             (20, [(18, "noteoff", 70, 0), (19, "cc", 64, 127), (19, "noteoff", 49, 0)], 1, 65, 11, "離した音(ペダルで伸びている、もっと古い音より先)"),
+             (25, [], 1, 68, 4, "ペダルだけで伸びている音"),
+             (30, [(28, "cc", 64, 0), (29, "noteoff", 40, 0)], 1, 71, 1, "離した音(最も低い音でも)"),
+             (35, [], 1, 74, 5, "最も古い音(次に低い音は残す)")]
+    for b, before, channel, note, _, _ in steps:
+        for at_block, *message in before:
+            args += ["--midi2", block(at_block), 1] + message
+        args += ["--midi2", block(b), channel, "noteon", note, 100]
+    _, out, code = run(r, CHAIN, args)
+    rows = {x["b"]: x.get("notes", "").split(",") for x in traces(out)}
+    for b, _, _, note, voice, label in steps:
+        got = [i for i, n in enumerate(rows.get(b, [])) if n == str(note)]
+        check(code == 0 and got == [voice], f"16 声の後のノート {note}: {label} = ボイス {voice}(実際 {got})")
+    m = re.search(r"ALLOC process_block=(\d+)", out)
+    check(m and m.group(1) == "0", f"16 声を超えるノートで processBlock の中の確保が {m.group(1) if m else '?'} 回")
 
     print("RESULT:", "PASS" if not failures else f"FAIL ({len(failures)})")
     sys.exit(1 if failures else 0)
