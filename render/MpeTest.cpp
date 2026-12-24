@@ -34,8 +34,13 @@
 //           also equal to the old "subtract 1 once". An increment of exactly
 //           1.0 from the phase 1 - 2^-53 is the one point where the two
 //           differ (the old formula left 1.0).
-//   mpecap  the MPE bend cap: note 120 with pitch EG +24 at 44.1 kHz and a
-//           bend away from the centre is drawn with the factor fMax / base.
+//   high    bends of very high notes (with its pitch envelope the first passes
+//           half the sample rate, the second goes far past it): note 120 with pitch
+//           EG +24 and note 127 with the widest bends (+96 of its own and +96
+//           of the master) at 44.1 kHz, held and then moving: every segment is
+//           drawn with the bend's own factor, the FM operators get it too, the
+//           phase stays in [0, 1), and the output is heard, finite and at most
+//           0.5.
 
 #include <JuceHeader.h>
 #include "be/RdhSynthesiser.h"
@@ -494,25 +499,68 @@ namespace
     }
 
     //==========================================================================
-    void mpeCapCase()
+    void highBendCase()
     {
-        Rig r (44100.0, 1024);
-        for (auto* v : r.voices)
-            v->setPitchEnvAmount (24.0f);
-        juce::MidiBuffer mb;
-        mb.addEvent (pb (2, 8300), 0);
-        mb.addEvent (on (2, 120), 0);
-        r.buf.clear();
-        r.synth.renderNextBlock (r.buf, mb, 0, 512);
-        auto* voice = r.voices[(size_t) r.voiceOf (120)];
-        const double fMax = 0.45 * 44100.0 / std::exp2 ((double) juce::jmax (0.0f, 24.0f) / 12.0);
-        const double base = juce::MidiMessage::getMidiNoteInHertz (120) * 1.0;
-        const auto segments = voice->probeTakeSegments();
-        bool capped = ! segments.empty();
-        for (const auto& s : segments)
-            capped = capped && juce::exactlyEqual (s.ratio, fMax / base);
-        check (capped, "mpecap: note 120, pitch EG +24, bend 8300: every segment drawn with fMax / base ("
-                           + juce::String (fMax / base, 9) + ")");
+        // The voices get a filter here: without coefficients their output is silent.
+        struct Case { int note, value; double range; };
+        for (const auto& c : { Case { 120, 8300, 48.0 }, Case { 127, 16383, 96.0 } })
+        {
+            Rig r (44100.0, 2048, true);
+            for (auto* v : r.voices)
+            {
+                v->setPitchEnvAmount (24.0f);
+                v->setFilterCoefficients (juce::IIRCoefficients::makeLowPass (44100.0, 18000.0, 0.7));
+            }
+            juce::MidiBuffer mb;
+            if (c.range > 48.0)
+                for (int ch : { 1, 2 })
+                {
+                    mb.addEvent (cc (ch, 101, 0), 0);
+                    mb.addEvent (cc (ch, 100, 0), 0);
+                    mb.addEvent (cc (ch, 6, 96), 0);
+                }
+            mb.addEvent (pb (2, c.value), 0);
+            if (c.range > 48.0)
+                mb.addEvent (pb (1, c.value), 0);
+            mb.addEvent (on (2, c.note), 0);
+
+            // The bend held from the start, then moving to half its way while the note sounds.
+            float peak = 0.0f, quiet = 1.0f;
+            bool own = true, fmOwn = true, inRange = true;
+            RdhSynthVoice* voice = nullptr;
+            const double whole = unit (c.value) * c.range * (c.range > 48.0 ? 2.0 : 1.0);
+            const int    half  = 8192 + (c.value - 8192) / 2;
+            const double less  = whole - (unit (c.value) - unit (half)) * c.range;
+            for (int k = 0; k < 4; ++k)
+            {
+                if (k == 2)
+                    mb.addEvent (pb (2, half), 0);
+                r.buf.clear();
+                r.synth.renderNextBlock (r.buf, mb, 0, 512);
+                mb.clear();
+                voice = r.voices[(size_t) r.voiceOf (c.note)];
+                const auto segments = voice->probeTakeSegments();
+                own = own && ! segments.empty() && (k != 2 || segments.size() > 2);
+                for (const auto& s : segments)
+                    own = own && juce::exactlyEqual (s.ratio, std::exp2 (s.semitones / 12.0));
+                own = own && std::abs (segments.back().semitones - (k < 2 ? whole : less)) < 1.0e-9;
+                const auto& fm = voice->probeFmEngine();
+                for (int o = 0; o < 4; ++o)
+                {
+                    const double inc = fm.probeBaseInc (o) * (double) (float) segments.back().ratio * 1.0;
+                    fmOwn = fmOwn && juce::exactlyEqual (fm.probeOperator (o).getPhaseInc(), inc - std::floor (inc));
+                }
+                const double phase = voice->probeOscPhase (0, 0);
+                inRange = inRange && phase >= 0.0 && phase < 1.0;
+                const float p = r.buf.getMagnitude (0, 512);
+                peak  = std::isfinite (p) ? std::max (peak, p) : std::numeric_limits<float>::infinity();
+                quiet = std::min (quiet, p);
+            }
+            const juce::String what = "high: note " + juce::String (c.note) + ", pitch EG +24, " + juce::String (whole, 2) + " semitones up, then " + juce::String (less, 2) + ": ";
+            check (own && inRange, what + "the bend's own factor in every segment, the phase in [0, 1)");
+            check (fmOwn, what + "every FM operator's increment = the fraction of baseInc x float (factor)");
+            check (quiet > 0.001f && peak <= 0.5f, what + "peak in a block of 512 from " + juce::String (quiet, 4) + " to " + juce::String (peak, 4) + " (heard, and at most 0.5)");
+        }
     }
 
     //==========================================================================
@@ -551,7 +599,7 @@ int main()
     fmCases();
     osCapCase();
     oscPhaseCases();
-    mpeCapCase();
+    highBendCase();
     denseCase();
     std::printf ("%d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

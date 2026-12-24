@@ -181,7 +181,7 @@ public:
         noteGainPos = mpeRampLength;
         noteGainOn  = noteMatrix && (noteCtx->gain || eval.gain != 1.0f);
         if (mpeBendCur != 0.0)   // a zero initial sum leaves the FM factors alone
-            mpeSyncFm (mpeEffectiveRatio());
+            mpeSyncFm();
     }
 
     void stopNote (float /*velocity*/, bool allowTailOff) override
@@ -1018,7 +1018,7 @@ public:
     double probeOscPhase (int u, int o) const noexcept           { return phase[u][o]; }
     void   probeSetOscPhase (int u, int o, double p) noexcept    { phase[u][o] = p; }
     // Each renderSamples call since the last take: its position in the
-    // block, length, bend (semitones) and the (capped) factor used.
+    // block, length, bend (semitones) and the factor used.
     struct ProbeSegment { int start = 0, length = 0; double semitones = 0.0, ratio = 1.0; };
     std::vector<ProbeSegment> probeTakeSegments() { auto s = probeSegments; probeSegments.clear(); return s; }
     double probeMpeTarget()  const noexcept { return mpeBendTarget; }
@@ -1207,8 +1207,8 @@ private:
     // steps: k + 1, current = start + (target - start) * min (1, 16 k / L),
     // r = 16. r carries over between calls, and the ramp ends after the
     // segment in which min (...) reached 1. With the ramp done and the factor
-    // constant the rest is one call. Before each call the (capped) factor
-    // goes to the oscillators and, when it changed, to the FM engine.
+    // constant the rest is one call. Before each call the factor goes to the
+    // oscillators and, when it changed, to the FM engine.
     // Returns as renderSamples; the caller ends the note once, at the end.
     RDH_NOINLINE bool renderMpeSegments (juce::AudioBuffer<float>& buffer, int startSample, int numSamples,
                                          double sr, float gainScale) noexcept
@@ -1230,8 +1230,8 @@ private:
                 mpeRampLeft = 16;
             }
             const int len = segmented ? juce::jmin (mpeRampLeft, numSamples - done) : numSamples - done;
-            const double r = mpeEffectiveRatio();
-            mpeSyncFm (r);
+            const double r = mpeBendRatio;
+            mpeSyncFm();
            #ifdef RDH_ENGINE_PROBES
             probeSegments.push_back ({ startSample + done, len, mpeBendCur, r });
            #endif
@@ -1392,27 +1392,14 @@ private:
         return rdh::synth::MpeState::bendToUnit (z.masterBend) * (double) z.masterRange;
     }
 
-    // The bend's frequency factor, capped so that the oscillator's base
-    // frequency stays at or below 0.45 sr (with room for a positive pitch
-    // envelope): the oscillator phase steps below 1 even with unison detune.
-    double mpeEffectiveRatio() const noexcept
+    // The FM operators get matrix pitch x bend (as float) when the bend factor
+    // differs from the one they have.
+    void mpeSyncFm() noexcept
     {
-        if (mpeBendRatio == 1.0)
-            return 1.0;
-        const double fMax = 0.45 * getSampleRate()
-                          / std::exp2 ((double) juce::jmax (0.0f, pitchEnvAmountSemitones) / 12.0);
-        const double base = baseFreqHz * pitchModFactor;
-        return base * mpeBendRatio > fMax ? fMax / base : mpeBendRatio;
-    }
-
-    // The FM operators get matrix pitch x bend (as float) when the capped bend
-    // factor differs from the one they have.
-    void mpeSyncFm (double r) noexcept
-    {
-        if (juce::exactlyEqual (r, mpeAppliedRatio))
+        if (juce::exactlyEqual (mpeBendRatio, mpeAppliedRatio))
             return;
-        mpeAppliedRatio = r;
-        fmEngine.setPitchRatioFactors ((float) ((double) fmMatrixPitch * r), fmMatrixRatios.data());
+        mpeAppliedRatio = mpeBendRatio;
+        fmEngine.setPitchRatioFactors ((float) ((double) fmMatrixPitch * mpeBendRatio), fmMatrixRatios.data());
     }
 
     void finishNote (int offset) noexcept
@@ -2312,7 +2299,7 @@ private:
     double mpeBendStart    = 0.0;
     double mpeBendTarget   = 0.0;
     double mpeBendRatio    = 1.0;   // exp2 (mpeBendCur / 12)
-    double mpeAppliedRatio = 1.0;   // capped ratio last given to the FM engine
+    double mpeAppliedRatio = 1.0;   // the ratio last given to the FM engine
     int    mpeRampLength   = 221;   // lround (0.005 sr)
     int    mpeRampStep     = 0;     // k
     int    mpeRampLeft     = 0;     // samples left in the current 16-sample segment
