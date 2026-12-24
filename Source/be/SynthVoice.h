@@ -229,8 +229,9 @@ public:
                 fenvCorr.offset (fenvLastDelta);
             }
             // A held start (see filterEnvBlock) draws the release too, unless
-            // the envelope came to rest earlier in this block.
-            if (fenvHold && (rested || ! (blockCtx->filterEnvOn && filterEnv.isReleasing())))
+            // the envelope came to rest earlier in this block and the cutoff is
+            // there too (heldFall).
+            if (fenvHold && ! heldLate() && (rested || ! (blockCtx->filterEnvOn && filterEnv.isReleasing())))
                 endHold (false);
             if (! fenvHold && blockCtx->filterEnvOn && blockCtx->rampsAllowed && voiceFilterPath && filterEnv.isReleasing() && ! onSvfPath())
                 enterFenvSvf();   // the release moves the cutoff from here
@@ -513,6 +514,9 @@ public:
             return;
         double f0, q0;
         currentFQ (f0, q0);
+        if (fenvHold && heldLate())
+            f0 = heldWant;   // the cutoff the envelope asks for: what the limit still holds back would go into
+                             // the correction, and a release would add it on the way up
         if (jumpBase)
             cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
         voiceBase = cutoffSmoothed.getCurrentValue();
@@ -590,13 +594,15 @@ public:
     // An amount that leaves 0 while the note sounds, with no LFO on the filter,
     // starts the envelope from a held start instead (`egStarts`, renderHeld):
     // for the same motion through a sound's low partials the state-variable
-    // filter gives a louder 1-8 kHz band than the direct form I.
+    // filter gives a louder 1-8 kHz band than the direct form I. It lasts until
+    // the envelope rests and the cutoff, which falls no faster than a limit
+    // (heldFall), is there; an LFO that starts meanwhile waits for the cutoff.
     void filterEnvBlock (bool egStarts) noexcept
     {
         const bool moving = blockCtx->filterEnvOn && filterEnv.isMoving();
         if (fenvHold)
         {
-            if (! moving || blockCtx->lfo != nullptr)
+            if (! heldLate() && (! moving || blockCtx->lfo != nullptr))   // an LFO that starts waits until the cutoff is there (lfoFilterBlock)
                 endHold (moving);
         }
         else if (fenvSvf)
@@ -609,6 +615,10 @@ public:
             if (egStarts && blockCtx->lfo == nullptr && ! lfoPath)
             {
                 fenvHold = heldFirst = true;   // beginVoiceFilterMove starts the move
+                double q;
+                currentFQ (heldF, q);
+                heldWant = heldF;
+                heldPos  = blockCtx->pos;
                #if RDH_TEST_HOOKS
                 traceFilterEvent (blockCtx->pos, "fhold");
                #endif
@@ -632,11 +642,19 @@ public:
     // values (not a rate change, which could put a waveform's jump between
     // them). The cutoff and the resonance knob move by glides of their own
     // (KnobGlide): a fixed difference would be wrong once the LFO has moved on,
-    // at the limits and where it adds to a low resonance.
+    // at the limits and where it adds to a low resonance. A held start
+    // (filterEnvBlock) goes on until its cutoff is there; the voice enters the
+    // LFO path after it.
     void lfoFilterBlock() noexcept
     {
         joinHave = false;
         const auto* c = blockCtx->lfo;
+        if (fenvHold)   // the LFO waits (filterEnvBlock); until then what it gives per block is a target to move to, as a wheel's
+        {
+            if (filterTargetMoved)
+                joinFilterTarget();
+            return;
+        }
         if (c == nullptr)
         {
             if (lfoPath)
@@ -1712,7 +1730,8 @@ private:
     }
 
     // A held start: the filter envelope started on a sounding note because its
-    // amount left 0 (fenvHold, until the envelope rests, a release included).
+    // amount left 0 (fenvHold, until the envelope rests, a release included, and
+    // the cutoff is there: heldLate).
     // The voice is drawn by the direct form I with coefficients along the
     // envelope, and by the state-variable filter while the cutoff is above a
     // border, where the direct form's poles ring close to the Nyquist
@@ -1765,6 +1784,7 @@ private:
     void switchHeldForm (bool svf, std::int64_t pos) noexcept
     {
         fenvSvf = svf;
+        heldWant = heldF;   // the state-variable filter follows the envelope itself
         if (! svf)
             dfLoad = dfNote = svfOn = false;
         else if (dfWarm >= 2 && ! svfOn)
@@ -1778,10 +1798,27 @@ private:
        #endif
     }
 
-    // Ends a held start at the block's first sample or at a note-off: `svf`,
-    // the state-variable filter goes on (an LFO starts to move the filter);
-    // otherwise the envelope rests or its amount is no longer in use, and the
-    // move ends as after any other change.
+    // The cutoff of a held start falls no faster than the filter's ringing dies
+    // away. The direct form I continues the slope of its past output, and with a
+    // cutoff that falls the same slope is a larger swing. So 1 / cutoff grows by
+    // at most 2 pi / Q in a second: at that speed what the falling cutoff adds to
+    // the ringing is just what the ringing loses, and it stays as large as it is.
+    // A fast envelope arrives a little later (2 ms at 160 Hz and Q 2, 16 ms at
+    // 100 Hz and Q 10), and the hold lasts until it is there.
+    double heldFall (double f, double q, std::int64_t pos, double sr) noexcept
+    {
+        const double slowest = 1.0 / (1.0 / heldF + juce::MathConstants<double>::twoPi * (double) (pos - heldPos) / (sr * q));
+        heldWant = f;
+        heldF    = juce::jmax (f, slowest);
+        heldPos  = pos;
+        return heldF;
+    }
+    bool heldLate() const noexcept { return heldF > heldWant; }
+
+    // Ends a held start at the block's first sample or at a note-off, once the
+    // cutoff is there: `svf`, the state-variable filter goes on (an LFO moves the
+    // filter from here on); otherwise the envelope rests or its amount is no
+    // longer in use, and the move ends as after any other change.
     RDH_NOINLINE void endHold (bool svf) noexcept
     {
         fenvHold = false;
@@ -2286,8 +2323,10 @@ private:
                 lf = std::log2 ((double) juce::jlimit (20.0f, (float) (sr * 0.49), voiceBase * std::exp2f (fenv * filterEnvAmount * 7.0f)));
                 lq = std::log2 ((double) resoTarget);
             }
-            const double fq = juce::jlimit (20.0, sr * 0.49, std::exp2 (lf + corrF.s2));
+            double fq = juce::jlimit (20.0, sr * 0.49, std::exp2 (lf + corrF.s2));
             const double qq = juce::jlimit (0.1, 10.0, std::exp2 (lq + corrQ.s2));
+            if (fenvHold)
+                fq = heldFall (fq, qq, pos, sr);
             const auto c = juce::IIRCoefficients::makeLowPass (sr, fq, qq);
             std::copy (c.coefficients, c.coefficients + 5, dfC);
         }
@@ -2522,6 +2561,10 @@ private:
     };
     TakenFilter taken;
     rdh::synth::FilterTails* filterTails = nullptr;
+    // A held start's cutoff in the direct form, the one the envelope asked for
+    // there (lower: the limit still holds the first up), and their sample (heldFall).
+    double heldF = 1000.0, heldWant = 1000.0;
+    std::int64_t heldPos = 0;
    #if RDH_TEST_HOOKS
     juce::String* lfoTraceSink = nullptr;
     int           lfoTraceVoice = 0;

@@ -25,6 +25,8 @@
      （0.5 に上げる: カットオフ 2000・Q 0.707 と、カットオフ 500・Q 2。-1.0 に下げる: カットオフ 20000・アタック 10 ms）。
   9. 量 -0.5・カットオフ 500・Q 2・アンプのリリース 20 ms の和音を、鳴り終わった後に同じ位置でもう一度弾くと、1 回目と
      サンプルまで一致すること（前のノートのフィルターの響きが残っていないこと）。
+  10. 音を鳴らしている途中で量を 0 からマイナスへ一度に動かし、フィルターが速く閉じるとき、そこから先のピークが、同じ音を
+     途中のどのカットオフに止めたときよりも 6 dB を超えて大きくならないこと。閉じている途中で離鍵しても同じこと。
   どの描画も、出力のピークが -30 dBFS 以上であること（音が出ている）。1・2・3・6・8 の描画は、量 0 の同じ描画との差の
   最大が下限以上であること（エンベロープが効いている。量を半分にすると約 3 dB 下がって落ちる）。
 """
@@ -217,6 +219,21 @@ def main():
             first, second = x[t1:t1 + n], x[t2:t2 + n]
             report(first == second and peak(first) >= -40.0, "second chord - first chord: %s, output peak %.1f dBFS"
                    % ("identical" if first == second else "difference %.1f dBFS" % peak([p - q for p, q in zip(first, second)]), peak(first)))
+        print("== 10. the amount leaves 0 for a negative value while notes sound: the peak from there on, over the same notes with the filter held still on its way")
+        for wave, keys, cutoff, q, amount, attack, release, off, k in ((1, [36, 40, 43, 48, 52, 55, 60, 67], 500.0, 5.0, -1.0, 0.005, 0.3, None, 24), (2, [45, 52], 500.0, 10.0, -1.0, 0.005, 0.3, None, 22),
+                                                                       (2, [73], 300.0, 8.0, -0.6, 0.003, 0.005, 6.0, 18), (1, [48], 100.0, 5.0, -0.4, 0.003, 0.005, 9.7, 18)):
+            t, notes = 512 * k, [(160, c, True) for c in keys]
+            notes += [(t + ms(off), c, False) for c in keys] if off else []
+            ov = dict(waveType=wave, filterResonance=q, filter_env_amount=0.0, filter_env_attack=attack, filter_env_decay=0.03, filter_env_sustain=1.0, filter_env_release=release, release=0.3)
+            x = render(r, work, dict(ov, filterCutoff=cutoff), notes, 0.6, event=(k, "filter_env_amount", amount))
+            still = [render(r, work, dict(ov, filterCutoff=max(20.0, cutoff * 2 ** (7 * amount * i / 8))), notes, 0.6) for i in range(9)]
+            if x is None or None in still:
+                report(False, "render failed")
+                continue
+            a = t + ms(off) if off else t
+            level, most = peak(x[a:]), max(peak(y[t:]) for y in still)
+            report(level <= most + 6.0 and peak(x) >= -30.0, "%d note(s), cutoff %.0f, Q %.3g, amount 0 -> %.2f%s: %.1f dBFS, held still at most %.1f (limit +6 dB over it: %+.1f)"
+                   % (len(keys), cutoff, q, amount, ", note-off %.0f ms later" % off if off else "", level, most, level - most))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)
