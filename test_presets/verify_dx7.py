@@ -22,17 +22,21 @@ DX7 アルゴリズム集合(fmAlgoSchema="v21")のオフライン検証。
                1.5 倍になる
   8. 対比較  : 接続が同じアルゴリズム 3 と 4、5 と 6 は、フィードバック量 0 で同じ音、
                0 より大きいと違う音になる
+  9. 折り返し: 比がすべて 1 の変調を 2〜4 段重ねた高い音(ノート 69・81・93)で、倍音でない
+               成分が音全体の -60 dB 以下(オーバーサンプリングしたレートの中での折り返しが
+               小さいレベルで見る)。3 段と 3 枝では、間引きが単純な平均だと -30〜-10 dB になる
 
 REFERENCE はエンジンの表とは別に、公開されている DX7 互換実装 2 つ(Dexed / hexter)の
 アルゴリズム定義を突き合わせて書き起こしたもの。"m>t" は「OPm が OPt を変調する」。
 アルゴリズム 4 と 6 は複数オペレーターにまたがるフィードバックループで、出口の
 オペレーターの出力が入口の OP6 に戻る(hexter と Dexed の Mark I エンジンと同じ)。
 
-判定は 6・7 を除き「レンダー結果のバイト一致/不一致」で行う(同じ入力は必ず同じ出力になる)。
+判定は 6・7・9 を除き「レンダー結果のバイト一致/不一致」で行う(同じ入力は必ず同じ出力になる)。
 標準ライブラリのみで動く。
 """
 import array
 import hashlib
+import math
 import os
 import subprocess
 import sys
@@ -172,6 +176,42 @@ class Renderer:
         return self.cache[key]
 
 
+def folded(r, algo, levels, note):
+    """The part of the FM's sound that is no harmonic, in dB of the whole: every ratio is 1, so all the harmonics are multiples of the
+    note. 2205 samples at 44.1 kHz hold a whole number of periods of the notes 69, 81 and 93: the harmonics are bins of their own."""
+    n, at = 2205, 13230
+    preset = r.write_preset(algo, levels, 0.0, 0.0)
+    with open(preset, encoding="utf-8") as f:
+        text = f.read()
+    for key, value in [("sustain", 0.0), ("decay", 0.001), ("attack", 0.001)] + [(f"fm_op{op}_ratio", 1.0) for op in OPS]:   # no oscillator
+        head, tail = text.split(f'<PARAM id="{key}" value="', 1)
+        text = head + f'<PARAM id="{key}" value="{fmt(value)}' + tail[tail.index('"'):]
+    with open(preset, "w", encoding="utf-8") as f:
+        f.write(text)
+    raw = os.path.join(r.workdir, "case.f32")
+    done = subprocess.run([r.binary, preset, "/dev/null", "--note", str(note), "--secs", "0.6", "--raw-f32", raw], capture_output=True, text=True)
+    r.count += 1
+    if done.returncode != 0:
+        r.failed.append(f"algo {algo}: levels={levels} の描画が失敗(終了コード {done.returncode})")
+        return None
+    x = array.array("f")
+    with open(raw, "rb") as f:
+        x.frombytes(f.read())
+    if sys.byteorder != "little":
+        x.byteswap()
+    x = x[0::2][at:at + n]
+    whole = sum(v * v for v in x) / n
+    if whole < 1e-6:
+        return None
+    periods, wave_ = round(440.0 * 2 ** ((note - 69) / 12) * n / 44100), [2 * math.pi * i / n for i in range(n)]
+    harmonics = 0.0
+    for k in range(0, n // 2 + 1, periods):
+        c = sum(v * math.cos(wave_[i * k % n]) for i, v in enumerate(x)) / n
+        s = sum(v * math.sin(wave_[i * k % n]) for i, v in enumerate(x)) / n
+        harmonics += (c * c + s * s) * (2 if k else 1)
+    return 10 * math.log10(max((whole - harmonics) / whole, 1e-15))
+
+
 def tail_peak(binary, workdir, main_preset, mid_preset):
     """main を発音中に mid へ切り替え、離鍵後に main へ戻したときの、末尾 15% のピーク(24bit 整数)。"""
     wav = os.path.join(workdir, "switch.wav")
@@ -281,6 +321,13 @@ def main():
                   f"algo {a} と {b}: フィードバック量 0 で音が違う")
             check(r.render(a, set(OPS), feedback=0.3) != r.render(b, set(OPS), feedback=0.3),
                   f"algo {a} と {b}: フィードバック量 0.3 で音が同じ(ループになっていない)")
+
+        # 9. 折り返し: アルゴリズム 1 の OP3 ← 4 ← 5 ← 6 と、16 の 3 枝 → OP1。
+        for name, algo, levels in (("2 段・レベル 1", 1, {3: 1.0, 4: 1.0}), ("3 段・レベル 0.85", 1, {3: 0.85, 4: 0.85, 5: 0.85}),
+                                   ("4 段・レベル 0.35", 1, {3: 0.35, 4: 0.35, 5: 0.35, 6: 0.35}), ("3 枝・レベル 0.6", 16, {op: 0.6 for op in OPS})):
+            for note in (69, 81, 93):
+                off = folded(r, algo, levels, note)
+                check(off is not None and off <= -60.0, f"折り返し: {name}・ノート {note}: 倍音でない成分が " + ("測れない" if off is None else f"{off:.1f} dB"))
 
         here = os.path.dirname(os.path.abspath(__file__))
         dx7_preset = os.path.join(here, "test-dx7-algo32-additive.rdhs")

@@ -649,8 +649,9 @@ namespace
     }
 
     //==========================================================================
-    // (xii) A level that is no number for one sample (a broken preset can bring
-    // one): it stays in the filter, but not in the way of the note's end.
+    // (xii) A value that is no number (a broken preset can bring one): it stays
+    // in the filter, but not in the way of the note's end. A level of that kind
+    // is not taken at all; a velocity sensitivity is, at the note's start.
     void testNotANumber()
     {
         Setup s;
@@ -659,14 +660,26 @@ namespace
         e.prepare (44100.0);
         configure (e, s);
         e.noteOn (0.8f, s.hz);
+        bool finite = true;
         for (int n = 0; n < 2500; ++n)
         {
             if (n == 1000) e.setOperatorLevel (0, std::numeric_limits<float>::quiet_NaN());
             if (n == 1001) e.setOperatorLevel (0, s.level[0]);
             if (n == 1100) e.noteOff();
-            e.processSample();
+            finite = std::isfinite (e.processSample()) && finite;
         }
-        check (! e.isActive(), "(xii) idle after a value that is no number");
+        check (finite, "(xii) a level that is no number is not taken");
+        check (! e.isActive(), "(xii) idle after a level that is no number");
+
+        float last = 0.0f;
+        e.noteOn (std::numeric_limits<float>::quiet_NaN(), s.hz);
+        for (int n = 0; n < 1500; ++n)
+        {
+            if (n == 100) e.noteOff();
+            last = e.processSample();
+        }
+        check (! std::isfinite (last), "(xii) the value is in the filter");
+        check (! e.isActive(), "(xii) idle all the same");
     }
 
     //==========================================================================
