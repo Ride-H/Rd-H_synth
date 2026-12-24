@@ -548,10 +548,12 @@ void RdhSynthAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlo
     // prepares again at the same rate, for example for a new block size:
     // coefficients, glides, positions, the volume and a preset switch under way
     // do not depend on it and go on untouched (only auto reduce, above, starts
-    // over, and with it the FM oversampling ratio).
+    // over, and with it the FM oversampling ratio). The same while all that is
+    // left is what still rang at a preset load: a switch under way may be fading
+    // it out, and starting over here would be a step.
     if (newRate)
         synth.clearFilterTails();
-    if (anythingSounds())
+    if (anythingSounds() || synth.looseTailsRing())
         return;
 
     for (auto& l : lfo)   // sample-rate change: phase-increment conversion
@@ -814,9 +816,9 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     buffer.clear();
 
     // --- Preset switching: read -> check -> commit. A preset load
-    //     while voices sound (or what notes left in their filters still rings)
-    //     fades the output out on the old values, switches at zero and fades
-    //     back in; while silent it switches as soon as the load has ended.
+    //     while voices sound fades the output out on the old values, switches
+    //     at zero and fades back in; while none does it switches as soon as the
+    //     load has ended (what notes left in their filters rings on, below).
     //     Everything below uses the committed values only.
     const int numSamples = buffer.getNumSamples();
     const std::uint32_t g1 = loadGen.load();
@@ -837,7 +839,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         case SwitchState::Normal:
             if (! pending)
                 tryCommit = true;
-            else if (! anythingSounds())
+            else if (! anyVoiceActive())
             {
                 if (d1 == 0)
                     tryCommit = true;
@@ -928,6 +930,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         }
     }
     const bool switchedAtZero = (committed && stateAtStart == SwitchState::Hold) || zeroSwitchPending;
+    const bool loadedInSilence = committed && pending && stateAtStart == SwitchState::Normal;
     zeroSwitchPending = false;
     // The values committed before this block's (when this block committed): a
     // change between them, made while voices sound, is moved smoothly.
@@ -1347,6 +1350,15 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         }
     }
 
+    // A load taken while no voice sounds: what notes left in their filters rings
+    // out as loud as it is, past the volume, which is the new preset's at once.
+    if (loadedInSilence && (synth.filterTailsRing() || synth.looseTailsRing()))
+    {
+        synth.loosenFilterTails (volumeGlide.active ? volumeGlide.s2 : (double) volumeSmoothed.getCurrentValue());
+        volumeGlide.stop();
+        volumeSmoothed.setCurrentAndTargetValue (volumeEff);
+    }
+
     // Volume: a change while anything sounds (judged before this block's MIDI),
     // of the knob or of the matrix, moves by the glide; otherwise as before.
     const bool volumeGlideStarts = ! switchedAtZero && ! volumeGlide.active
@@ -1412,6 +1424,8 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             volumeSmoothed.setTargetValue (volumeEff); // == volume when matrix off
         volumeSmoothed.applyGain (buffer, buffer.getNumSamples());
     }
+
+    synth.renderLooseTails (buffer);
 
     // The preset-switch fade. Not applied in the normal state.
     if (switchState != SwitchState::Normal)

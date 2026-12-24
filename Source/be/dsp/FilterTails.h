@@ -72,6 +72,14 @@ public:
     }
 
     void clear() noexcept       { count = 0; }
+
+    // Hands the tails over to `other`, `gain` times as loud. They go on ringing there.
+    void moveTo (FilterTails& other, double gain) noexcept
+    {
+        for (int i = 0; i < count; ++i)
+            other.add (tails[(size_t) i].a1, tails[(size_t) i].a2, tails[(size_t) i].y0 * gain, tails[(size_t) i].y1 * gain);
+        count = 0;
+    }
     bool empty() const noexcept { return count == 0; }
 
     // Adds the tails' next num samples to every channel.
