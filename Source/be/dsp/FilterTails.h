@@ -1,8 +1,8 @@
 /*
   ==============================================================================
     FilterTails.h
-    The ringing that notes leave in their filters when new notes take their
-    voices over, or start on them where they end.
+    The ringing that notes leave in their filters when they end, or when new
+    notes take their voices over.
   ==============================================================================
 */
 
@@ -13,12 +13,13 @@
 
 namespace rdh::synth
 {
-// The state of a filter means something only with the coefficients that made
-// it, and it is heard with the gain that comes after it. So a new note does not
-// go on with the voice's filter state when its own coefficients or its gain are
-// others, or while a filter is moving: it starts from an empty filter, as on a
-// free voice, and what the old note left rings out here, without input, with the
-// coefficients and the gain it had.
+// A note ends when its envelopes do, but at a low cutoff its filter still rings
+// then: stopping there is a click. And the state of a filter means something
+// only with the coefficients that made it, and is heard with the gain after it:
+// a new note that takes a voice over does not go on with it when its own
+// coefficients or its gain are others, or while a filter is moving. Both times
+// what the old note left rings out here, without input, with the coefficients
+// and the gain it had, and the voice's filter is empty.
 //
 // Without input a two-pole filter gives y[n] = -a1 y[n-1] - a2 y[n-2]: a tail
 // is the two coefficients and the next two outputs, in double (at low cutoffs
@@ -71,6 +72,14 @@ public:
     }
 
     void clear() noexcept       { count = 0; }
+
+    // Hands the tails over to `other`, `gain` times as loud. They go on ringing there.
+    void moveTo (FilterTails& other, double gain) noexcept
+    {
+        for (int i = 0; i < count; ++i)
+            other.add (tails[(size_t) i].a1, tails[(size_t) i].a2, tails[(size_t) i].y0 * gain, tails[(size_t) i].y1 * gain);
+        count = 0;
+    }
     bool empty() const noexcept { return count == 0; }
 
     // Adds the tails' next num samples to every channel.

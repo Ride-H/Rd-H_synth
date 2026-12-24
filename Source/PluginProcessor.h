@@ -402,8 +402,8 @@ private:
 
     // Smoothed master volume — prevents clicks on automation step changes.
     juce::LinearSmoothedValue<float> volumeSmoothed { 0.7f };
-    // A volume change while voices sound and no slot moves the volume:
-    // moved by this glide (tau 2.5 ms) instead of the 5 ms linear ramp.
+    // A volume change while voices sound, of the knob or of the matrix: moved
+    // by this glide (tau 2.5 ms) instead of the 5 ms linear ramp.
     rdh::synth::TwoPoleGlide volumeGlide;
     // The legacy filter path's coefficient move (log2 cutoff and Q, tau 6 ms,
     // every 16 samples of the running position) and that position.

@@ -9,7 +9,8 @@
                or the 6-OP DX7 set of 32 (Dx7Algorithms.h). The DX7 set uses
                a four-time / four-level envelope per operator (RateLevelEG.h)
                instead of the ADSR.
-    Anti-aliasing: 4× oversampling at ≤48 kHz, 2× at ≤96 kHz, 1× above.
+    Anti-aliasing: 4× oversampling at ≤48 kHz, 2× at ≤96 kHz, 1× above,
+    brought down with a half-band filter per halving (FMDecimator).
     CPU auto reduce may cap the ratio lower; the envelopes then keep running
     at the ratio the sample rate selects.
     Namespace: rdh::synth.
@@ -23,6 +24,7 @@
 #include "Envelope.h"
 #include "Dx7Algorithms.h"
 #include "RateLevelEG.h"
+#include "GlidedValues.h"
 #include <array>
 #include <cmath>
 #include <limits>
@@ -52,6 +54,119 @@ struct OperatorParams
 };
 
 //==============================================================================
+// Brings the oversampled output down to the sample rate: a half-band filter
+// for each halving, made of two all-pass branches (the elliptic design; one
+// multiplication per coefficient and output sample). Whatever would fold below
+// 20 kHz (at 44.1 kHz; in proportion at other rates) is at least 90 dB down.
+// The plain average it replaces took only 10 to 20 dB off high partials. A
+// one-zero filter at the end gives the treble the average's level (within
+// 0.4 dB up to 20 kHz), so that existing sounds keep their tone. It decays
+// through denormal numbers unless the caller turns them off (processBlock does).
+//==============================================================================
+class FMDecimator
+{
+public:
+    void reset() noexcept { *this = {}; }
+
+    // Nothing to hear is left in it (looked at once a block, by isActive); with
+    // halvingsRun false only align counts.
+    bool quiet (bool halvingsRun) const noexcept
+    {
+        float m = std::abs (in1) + std::abs (in2) + std::abs (out1) + std::abs (out2);
+        if (halvingsRun)
+        {
+            m = juce::jmax (m, std::abs (last));
+            for (float v : firstA)  m = juce::jmax (m, std::abs (v));
+            for (float v : firstB)  m = juce::jmax (m, std::abs (v));
+            for (float v : secondA) m = juce::jmax (m, std::abs (v));
+            for (float v : secondB) m = juce::jmax (m, std::abs (v));
+        }
+        return ! (m >= 1.0e-4f);     // true for a NaN too: it must not keep a voice for ever
+    }
+
+    // How much later than the average's the output is, in samples (at low
+    // frequencies). The operators start this much ahead, so that the FM keeps
+    // its place against the oscillators.
+    static constexpr double headStart (int ratio) noexcept { return ratio == 4 ? 4.4911 : ratio == 2 ? 1.4861 : 0.0; }
+
+    // x: the `ratio` samples (4, 2 or 1) of one output sample, oldest first.
+    forcedinline float process (const float* x, int ratio) noexcept
+    {
+        const float y = halvings (x, ratio);
+        return ratio == 4 ? align (y) : y;
+    }
+
+    // A second-order all-pass that evens out the delay of the 4 to 1 filter:
+    // with it, and the head start, the output keeps the average's phase within
+    // 2.5 degrees up to 15 kHz at 44.1 kHz, so that the FM adds up with an
+    // oscillator of the same pitch as before. From 88.2 kHz the 2 to 1 filter
+    // alone comes within 4 degrees.
+    forcedinline float align (float x) noexcept
+    {
+        const float y = 0.052088193f * (x - out2) - 0.314826721f * (in1 - out1) + in2;
+        in2 = in1;    in1 = x;
+        out2 = out1;  out1 = y;
+        return y;
+    }
+
+    // process without align.
+    forcedinline float halvings (const float* x, int ratio) noexcept
+    {
+        if (ratio == 4)
+        {
+            const float early = halve (x[0], x[1], kFirstA, kFirstB, firstA, firstB);
+            const float late  = halve (x[2], x[3], kFirstA, kFirstB, firstA, firstB);
+            return treble (halve (early, late, kSecondA, kSecondB, secondA, secondB), 0.156f, 0.25f);
+        }
+        if (ratio == 2)
+            return treble (halve (x[0], x[1], kSecondA, kSecondB, secondA, secondB), 0.125f, 0.5f);
+        return x[0];
+    }
+
+private:
+    // A chain of first-order all-pass sections at the output rate. d holds the
+    // last input of each section, then the last output.
+    template <size_t N>
+    static forcedinline float branch (float x, const float (&a)[N], float (&d)[N + 1]) noexcept
+    {
+        for (size_t i = 0; i < N; ++i)
+        {
+            const float y = (x - d[i + 1]) * a[i] + d[i];
+            d[i] = x;
+            x = y;
+        }
+        d[N] = x;
+        return x;
+    }
+
+    // Two samples to one; the gain of 2 is taken out in treble().
+    template <size_t A, size_t B>
+    static forcedinline float halve (float early, float late, const float (&a)[A], const float (&b)[B],
+                                     float (&da)[A + 1], float (&db)[B + 1]) noexcept
+    {
+        return branch (late, a, da) + branch (early, b, db);
+    }
+
+    forcedinline float treble (float x, float c, float gain) noexcept
+    {
+        const float y = (x + c * last) * (gain / (1.0f + c));
+        last = x;
+        return y;
+    }
+
+    // First halving (4 to 2): flat to 20 kHz, -96 dB from 68.2 kHz at 176.4 kHz.
+    // Second (2 to 1): flat to 20 kHz, -91 dB from 24.1 kHz at 88.2 kHz.
+    static constexpr float kFirstA[]  = { 0.066374827f, 0.675123611f };
+    static constexpr float kFirstB[]  = { 0.274208605f };
+    static constexpr float kSecondA[] = { 0.047668043f, 0.343093383f, 0.674728251f, 0.937005924f };
+    static constexpr float kSecondB[] = { 0.174489415f, 0.516950860f, 0.812016322f };
+
+    float firstA[3] {}, firstB[2] {}, secondA[5] {}, secondB[4] {};
+    float last = 0.0f;
+    float in1 = 0.0f, in2 = 0.0f, out1 = 0.0f, out2 = 0.0f;   // align
+};
+
+//==============================================================================
 // Single FM Operator: wavetable sine oscillator + independent ADSR.
 // Output (scaled by env·velocity·level·keyScale) doubles as the modulation
 // signal fed into other operators' phase (in cycles). ADSR runs at the
@@ -74,32 +189,32 @@ public:
     void setADSR (const juce::ADSR::Parameters& ap) { adsr.setParameters (ap); }
 
     // Level/keyScale → precomputed hot gain (bit-exact = level * keyScaleFactor).
-    // Called from FMEngine::setOperatorParams so per-block level automation is
-    // preserved (levelKey re-synced whenever level changes).
-    void setLevel (float level) noexcept { levelVal = level; levelKey = levelVal * keyScaleFactor; }
+    void  setLevel (float level) noexcept { levelVal = level; levelKey = levelVal * keyScaleFactor; }
+    float getLevel() const noexcept       { return levelVal; }
 
-    void noteOnHot (float vel, double phaseIncrement, float keyScaleFac, float level) noexcept
+    // startPhase: in [0, 1).
+    void noteOnHot (float vel, double phaseIncrement, float keyScaleFac, float level, double startPhase) noexcept
     {
         velocity       = vel;
         setPhaseInc (phaseIncrement);
         keyScaleFactor = keyScaleFac;
         levelVal       = level;
         levelKey       = levelVal * keyScaleFactor;   // bit-exact: level * keyScale
-        phase          = 0.0;
+        phase          = startPhase;
         prevOut1 = prevOut2 = 0.0f;
         adsr.noteOn();
     }
 
     // Same per-note setup as noteOnHot, for operators whose envelope is
     // supplied from outside (DX7 set): the ADSR is not started.
-    void noteOnHotNoEnv (float vel, double phaseIncrement, float keyScaleFac, float level) noexcept
+    void noteOnHotNoEnv (float vel, double phaseIncrement, float keyScaleFac, float level, double startPhase) noexcept
     {
         velocity       = vel;
         setPhaseInc (phaseIncrement);
         keyScaleFactor = keyScaleFac;
         levelVal       = level;
         levelKey       = levelVal * keyScaleFactor;
-        phase          = 0.0;
+        phase          = startPhase;
         prevOut1 = prevOut2 = 0.0f;
     }
 
@@ -124,6 +239,13 @@ public:
     // than a cycle, and a phase that grows loses its fraction in process()'s
     // single precision.
     void setPhaseInc (double inc) noexcept { phaseInc = inc - std::floor (inc); }
+
+    // By any number of cycles; the phase stays in [0, 1).
+    void shiftPhase (double cycles) noexcept
+    {
+        phase += cycles;
+        phase -= std::floor (phase);
+    }
 
     float prevAvg() const noexcept { return (prevOut1 + prevOut2) * 0.5f; }
 
@@ -227,8 +349,9 @@ public:
     {
         baseSampleRate = baseSR;
         naturalOsRatio = naturalOsRatioFor (baseSR);
-        osRatio  = naturalOsRatio;
+        osRatio  = wantedOsRatio = averageRatio = naturalOsRatio;
         envSteps = 1;
+        settleOsRatio();
         const double osRate = baseSR * osRatio;
         for (auto& op : ops)
             op.prepare (osRate);
@@ -238,35 +361,45 @@ public:
         // times are unchanged: Envelope::setSampleRate (as juce::ADSR's) does not recompute
         // its rates, setParameters does.
         for (auto& c : opCold)
-            c.lastA = c.lastD = c.lastS = c.lastR = -1.0f;
+            c.lastA = c.lastD = c.lastR = -1.0f;
         fadeStep = 1.0f / (RateLevelEG::kGlideSeconds * (float) baseSR);
+        settings.setTiming (kSettingGlideSeconds, baseSR, 1.0e-5);
+        catchLength = juce::jmax (1, (int) std::lround (0.0015 * baseSR));
+        catchLeft = 0;
+        owed.fill (0.0);
         settleSwitch();
     }
 
     // CPU auto reduce (block rate, audio thread): caps the oversampling ratio
-    // (4, 2 or 1). Sounding notes switch at once: every operator's increment
-    // and its modulation base are multiplied by old ratio / new ratio, a
-    // power of two, so the phase advance per base sample is unchanged; the
-    // envelopes keep ticking at the natural rate (envSteps per processed
-    // sample). Notes started later compute their increment at the new rate.
+    // (4, 2 or 1). The filter belongs to the ratio the sample rate selects; a
+    // capped engine gives the plain average (reducedOutput). While a note
+    // sounds, the output goes from one to the other over 5 ms, with the higher
+    // of the two ratios processed until then.
     void setOsRatioCap (int cap) noexcept
     {
         const int c = cap >= 4 ? 4 : cap >= 2 ? 2 : 1;
         const int r = juce::jmin (naturalOsRatio, c);
-        if (r == osRatio)
+        if (r == wantedOsRatio)
             return;
-        const double f = (double) osRatio / (double) r;
-        for (size_t i = 0; i < (size_t) MAX_OPERATORS; ++i)
+        wantedOsRatio = r;
+        if (r < naturalOsRatio)
+            averageRatio = r;
+        if (! isActive())
         {
-            opCold[i].baseInc *= f;
-            opCold[i].inc     *= f;
-            ops[i].setPhaseInc (opCold[i].inc);
+            settleOsRatio();
+            return;
         }
-        osRatio  = r;
-        envSteps = naturalOsRatio / r;
+        if (! reducing)
+            filterMix = 1.0f + 2.0f * fadeStep;   // the held averages fill first (later)
+        reducing = true;
+        if (r > osRatio && r == naturalOsRatio)
+            filterMix = -0.3f;   // 1.5 ms for the filter to fill before it is heard
+        if (r > osRatio || filterMix <= 0.0f)
+            changeOsRatio (r);
     }
 
-    int getOsRatio() const noexcept { return osRatio; }
+    // The ratio asked for (the cap, or the natural one).
+    int getOsRatio() const noexcept { return wantedOsRatio; }
 
     void noteOn (float vel, float baseHz)
     {
@@ -274,7 +407,12 @@ public:
         // note, so a pending set switch is settled here: the note always
         // starts in the new set.
         settleSwitch();
+        applySettings (false);
+        settleOsRatio();
+        catchLeft = -1;
+        owed.fill (0.0);
         const double osRate = baseSampleRate * osRatio;
+        const double ahead  = FMDecimator::headStart (naturalOsRatio) * osRatio;   // in oversampled samples
         // Per-note hot values are computed here from the cold params,
         // using the same formulas as before → bit-exact.
         const float note     = 69.0f + 12.0f * std::log2 (juce::jmax (1.0e-3f, baseHz) / 440.0f);
@@ -287,15 +425,16 @@ public:
             const double det        = std::pow (2.0, p.detune / 1200.0);
             const double inc        = baseHz * (double) p.ratio * det / osRate;
             const float  keyScale   = juce::jmax (0.0f, 1.0f - p.keyScale * ks);
+            const double start      = inc * ahead - std::floor (inc * ahead);
             c.baseInc = inc;   // modulation base for setPitchRatioFactors
             c.inc     = inc;
             if (egMode == EgMode::Adsr)
             {
-                ops[(size_t) i].noteOnHot (velScaled, inc, keyScale, p.level);
+                ops[(size_t) i].noteOnHot (velScaled, inc, keyScale, p.level, start);
             }
             else
             {
-                ops[(size_t) i].noteOnHotNoEnv (velScaled, inc, keyScale, p.level);
+                ops[(size_t) i].noteOnHotNoEnv (velScaled, inc, keyScale, p.level, start);
                 rlEg[(size_t) i].noteOn();
             }
         }
@@ -316,6 +455,7 @@ public:
         settleSwitch();
         for (auto& op : ops) op.reset();
         for (auto& e : rlEg) e.reset();
+        settleOsRatio();
     }
 
     bool isActive() const
@@ -325,34 +465,54 @@ public:
             if (ops[(size_t) i].isActive()) return true;
         for (const auto& e : rlEg)
             if (e.isActive()) return true;
-        return false;
+        // Its last samples: a voice ends at the start of a block. Below the
+        // natural ratio the halvings stand still with what they had.
+        return ! decimator.quiet (osRatio == naturalOsRatio)
+            || (reducing && std::abs (held[0]) + std::abs (held[1]) > 1.0e-4f);
     }
 
     bool  isEnabled()           const { return enabled; }
-    void  setEnabled (bool e)         { enabled = e; }
-    void  setOutputLevel (float l)    { outputLevel = l; }
-    void  setFeedback (float f)       { feedbackAmount = juce::jlimit (0.0f, 1.0f, f); }
+    void  setEnabled (bool e)
+    {
+        if (e && ! enabled)
+            emptyDecimator();   // what it held when the FM was switched off
+        enabled = e;
+    }
+    // The levels, the feedback amounts and the original set's sustains take
+    // effect in applySettings().
+    void  setOutputLevel (float l)    { settings.want (OutputLevel, l); }
+    void  setFeedback (float f)       { settings.want (Feedback, juce::jlimit (0.0f, 1.0f, f)); }
 
     void setOperatorParams (int idx, const OperatorParams& p)
     {
         if (idx < 0 || idx >= MAX_OPERATORS) return;
         OperatorCold& c = opCold[(size_t) idx];
         c.params = p;
-        ops[(size_t) idx].setLevel (p.level);   // per-block level automation → hot levelKey
+        settings.want (Level + idx, p.level);
+        settings.want (Sustain + idx, p.sustain);
 
-        // Change-detection guard: only re-push ADSR when its fields change.
+        // Change-detection guard: only re-push ADSR when its times change.
         if (! juce::exactlyEqual (p.attack,  c.lastA) || ! juce::exactlyEqual (p.decay,   c.lastD)
-         || ! juce::exactlyEqual (p.sustain, c.lastS) || ! juce::exactlyEqual (p.release, c.lastR))
+         || ! juce::exactlyEqual (p.release, c.lastR))
         {
             juce::ADSR::Parameters ap;
             ap.attack  = juce::jmax (0.001f, p.attack);
             ap.decay   = juce::jmax (0.001f, p.decay);
-            ap.sustain = p.sustain;
+            ap.sustain = setting (Sustain + idx);
             ap.release = juce::jmax (0.001f, p.release);
             ops[(size_t) idx].setADSR (ap);
-            c.lastA = p.attack; c.lastD = p.decay; c.lastS = p.sustain; c.lastR = p.release;
+            c.lastA = p.attack; c.lastD = p.decay; c.lastR = p.release;
         }
     }
+
+    // Every block, after the setters: while a note sounds (`glide`) what changed
+    // is moved to, one step() per sample, else it is set at once.
+    void applySettings (bool glide) noexcept
+    {
+        settings.apply (glide && enabled, [this] (int k) { return setting (k); }, [this] (int k, float v) { use (k, v); });
+    }
+    bool isMoving() const noexcept { return settings.isMoving(); }
+    void step() noexcept           { settings.step ([this] (int k, float v) { use (k, v); }); }
 
     // One operator's level only (a voice's own Mod Matrix result, block-rate):
     // as the level of setOperatorParams, also used by the next noteOn.
@@ -360,7 +520,7 @@ public:
     {
         if (idx < 0 || idx >= MAX_OPERATORS) return;
         opCold[(size_t) idx].params.level = level;
-        ops[(size_t) idx].setLevel (level);
+        settings.want (Level + idx, level);
     }
 
     // DX7 set only (block-rate): completes the operator's four-time /
@@ -393,7 +553,7 @@ public:
     void setOperatorFeedback (int idx, float amount) noexcept
     {
         if (idx < 0 || idx >= MAX_OPERATORS) return;
-        selfFb[(size_t) idx] = std::isfinite (amount) ? juce::jlimit (0.0f, 1.0f, amount) : 0.0f;
+        settings.want (OwnFeedback + idx, std::isfinite (amount) ? juce::jlimit (0.0f, 1.0f, amount) : 0.0f);
     }
 
     // Block-rate pitch & per-OP ratio modulation.
@@ -404,12 +564,28 @@ public:
     // modulates around it.
     void setPitchRatioFactors (float pitchFactor, const float* ratioFactorPerOp) noexcept
     {
+        const double ahead = FMDecimator::headStart (naturalOsRatio) * osRatio;   // as in noteOn
+        bool moved = false;
         for (int i = 0; i < activeOpCount; ++i)
         {
             OperatorCold& c = opCold[(size_t) i];
+            const double was = c.inc;
             c.inc = c.baseInc * (double) pitchFactor * (double) ratioFactorPerOp[i];
             ops[(size_t) i].setPhaseInc (c.inc);
+            // The head start follows; nothing moves when the pitch stays. At once
+            // before the note's first sample, else over 1.5 ms (catchUp): a jump of
+            // the phase is a click, and a pitch that keeps moving a noise.
+            const double shift = (c.inc - was) * ahead;
+            if (catchLeft < 0)
+                ops[(size_t) i].shiftPhase (shift);
+            else if (! juce::exactlyEqual (shift, 0.0))
+            {
+                owed[(size_t) i] += shift;
+                moved = true;
+            }
         }
+        if (moved)
+            catchLeft = catchLength;
     }
 
     // Called every block, before setAlgorithm(); repeated calls with the same
@@ -485,6 +661,33 @@ public:
    #endif
 
 private:
+    enum Setting { OutputLevel, Feedback, Level, OwnFeedback = Level + MAX_OPERATORS, Sustain = OwnFeedback + MAX_OPERATORS,
+                   numSettings = Sustain + MAX_OPERATORS };
+
+    float setting (int k) const noexcept
+    {
+        if (k == OutputLevel) return outputLevel;
+        if (k == Feedback)    return feedbackAmount;
+        if (k < OwnFeedback)  return ops[(size_t) (k - Level)].getLevel();
+        if (k < Sustain)      return selfFb[(size_t) (k - OwnFeedback)];
+        return ops[(size_t) (k - Sustain)].envelope().getParameters().sustain;
+    }
+
+    void use (int k, float v) noexcept
+    {
+        if (k == OutputLevel)     outputLevel = v;
+        else if (k == Feedback)   feedbackAmount = v;
+        else if (k < OwnFeedback) ops[(size_t) (k - Level)].setLevel (v);
+        else if (k < Sustain)     selfFb[(size_t) (k - OwnFeedback)] = v;
+        else
+        {
+            auto& op = ops[(size_t) (k - Sustain)];
+            auto  ap = op.envelope().getParameters();
+            ap.sustain = v;
+            op.setADSR (ap);
+        }
+    }
+
     void buildTopology (int id) noexcept
     {
         clearTopology();
@@ -533,8 +736,9 @@ public:
     float processSample() noexcept
     {
         if (! enabled) return 0.0f;
-        if (egMode != EgMode::Adsr || switchState != SwitchState::Steady || envSteps != 1) return processSampleSlow<Copy>();
-        float acc = 0.0f;
+        if (catchLeft != 0) catchUp();
+        if (egMode != EgMode::Adsr || switchState != SwitchState::Steady || reducing) return processSampleSlow<Copy>();
+        float y[4];
         for (int k = 0; k < osRatio; ++k)
         {
             float out[MAX_OPERATORS] = {};
@@ -552,9 +756,9 @@ public:
             float carrierSum = 0.0f;
             for (int c = 0; c < activeOpCount; ++c)
                 if (isCarrier[(size_t) c]) carrierSum += out[(size_t) c];
-            acc += carrierSum;
+            y[k] = carrierSum;
         }
-        return (acc / static_cast<float> (osRatio)) * outputLevel;
+        return decimator.process (y, osRatio) * outputLevel;
     }
 
     // A preset switch at zero output (the processor's fade) finishes an
@@ -588,7 +792,7 @@ public:
              + " slow=" + juce::String ((juce::int64) slowSamples)
              + " switch=" + (switchState == SwitchState::Steady ? "steady"
                             : switchState == SwitchState::FadingOut ? "out" : "in")
-             + " os=" + juce::String (osRatio);
+             + " os=" + juce::String (wantedOsRatio);
     }
 
 private:
@@ -601,12 +805,12 @@ private:
     template <int Copy>
     float processSampleSlow() noexcept
     {
-        // Under auto reduce (envSteps > 1) a separate, never inlined copy runs.
+        // Under auto reduce a separate, never inlined copy runs.
         // With the envelope stepping in this function, the compiler laid out
         // the voice's hot loop differently: about +7% (original set) and +14%
         // (DX7 set) instructions with auto reduce off, in link-time-optimised
         // builds.
-        if (envSteps != 1)
+        if (reducing)
             return processSampleReduced();
         return processSampleSlowImpl<false, Copy>();
     }
@@ -617,7 +821,7 @@ private:
     float processSampleSlowImpl() noexcept
     {
         ++slowSamples;
-        float acc = 0.0f;
+        float samples[4];
         for (int k = 0; k < osRatio; ++k)
         {
             // Auto reduce: each envelope advances envSteps samples per
@@ -658,12 +862,106 @@ private:
             float carrierSum = 0.0f;
             for (int c = 0; c < activeOpCount; ++c)
                 if (isCarrier[(size_t) c]) carrierSum += out[(size_t) c];
-            acc += carrierSum;
+            samples[k] = carrierSum;
         }
-        float y = acc / static_cast<float> (osRatio);
+        float y;
+        if constexpr (reduced) y = reducedOutput (samples);
+        else                   y = decimator.process (samples, osRatio);
         if (switchState != SwitchState::Steady)
             y *= advanceFade();
         return y * outputLevel;
+    }
+
+    // The output of an engine whose ratio is, was or will be capped: the plain
+    // average of averageRatio of the samples, or, on the way from or to the
+    // natural ratio, a mix with the filter's output. Then one step of the way.
+    float reducedOutput (const float* x) noexcept
+    {
+        float mean = 0.0f;
+        for (int k = 0; k < osRatio; k += osRatio / averageRatio)
+            mean += x[k];
+        mean = later (mean / static_cast<float> (averageRatio));
+        if (osRatio != naturalOsRatio)
+            return naturalOsRatio == 4 ? decimator.align (mean) : mean;
+
+        const float filtered = decimator.halvings (x, osRatio);
+        const float y = mean + juce::jlimit (0.0f, 1.0f, filterMix) * (filtered - mean);
+        filterMix += wantedOsRatio == naturalOsRatio ? fadeStep : -fadeStep;
+        if (filterMix >= 1.0f && wantedOsRatio == naturalOsRatio)
+        {
+            filterMix = 1.0f;
+            reducing  = false;
+        }
+        else if (filterMix <= 0.0f && wantedOsRatio != naturalOsRatio)
+        {
+            changeOsRatio (wantedOsRatio);
+        }
+        return naturalOsRatio == 4 ? decimator.align (y) : y;
+    }
+
+    // One sample's part of what the head start still owes after a pitch change.
+    RDH_NOINLINE void catchUp() noexcept
+    {
+        if (catchLeft > 0)
+        {
+            for (int i = 0; i < activeOpCount; ++i)
+            {
+                const double step = owed[(size_t) i] / catchLeft;
+                ops[(size_t) i].shiftPhase (step);
+                owed[(size_t) i] -= step;
+            }
+            --catchLeft;
+        }
+        else
+        {
+            catchLeft = 0;   // the note's first sample
+        }
+    }
+
+    // The average has no delay of its own, but the operators start ahead by the
+    // filter's: it is held back by whole samples (2, or 1 where the natural
+    // ratio is 2) before align, so that the FM keeps its place against the
+    // oscillators.
+    float later (float x) noexcept
+    {
+        const float y = held[naturalOsRatio == 4 ? 1 : 0];
+        held[1] = held[0];
+        held[0] = x;
+        return y;
+    }
+
+    void emptyDecimator() noexcept
+    {
+        decimator.reset();
+        held[0] = held[1] = 0.0f;
+    }
+
+    // Every operator's increment and its modulation base are multiplied by old
+    // ratio / new ratio, a power of two, so the phase advance per base sample
+    // is unchanged; the envelopes keep ticking at the natural rate (envSteps
+    // per processed sample).
+    void changeOsRatio (int r) noexcept
+    {
+        const double f = (double) osRatio / (double) r;
+        for (size_t i = 0; i < (size_t) MAX_OPERATORS; ++i)
+        {
+            opCold[i].baseInc *= f;
+            opCold[i].inc     *= f;
+            ops[i].setPhaseInc (opCold[i].inc);
+        }
+        osRatio  = r;
+        envSteps = naturalOsRatio / r;
+    }
+
+    // Nothing sounds (or a new note begins): the ratio asked for applies at
+    // once, and the filter is empty.
+    void settleOsRatio() noexcept
+    {
+        if (osRatio != wantedOsRatio)
+            changeOsRatio (wantedOsRatio);
+        reducing  = wantedOsRatio != naturalOsRatio;
+        filterMix = reducing ? 0.0f : 1.0f;
+        emptyDecimator();
     }
 
     // Gain for the current base-rate sample, then one step towards 0 (fading
@@ -698,6 +996,7 @@ private:
         buildTopology (latestAlgorithm);
         for (auto& op : ops) op.reset();
         for (auto& e : rlEg) e.reset();
+        emptyDecimator();   // it still holds the old set's sound at full gain
         fadeGain    = 1.0f;
         switchState = SwitchState::Steady;
     }
@@ -766,7 +1065,7 @@ private:
     struct OperatorCold
     {
         OperatorParams params;
-        float lastA = -1.0f, lastD = -1.0f, lastS = -1.0f, lastR = -1.0f; // ADSR change-guard cache
+        float lastA = -1.0f, lastD = -1.0f, lastR = -1.0f; // ADSR change-guard cache
         double baseInc = 0.0; // noteOn increment, modulation base (cold — hot layout unchanged)
         double inc     = 0.0; // the increment in use, with the whole cycles that the operator leaves out
     };
@@ -805,8 +1104,19 @@ private:
 
     // CPU auto reduce. Kept after every member above. osRatio is the ratio
     // in use; the envelopes and the ADSRs stay prepared at the natural one.
-    int naturalOsRatio = 4;
-    int envSteps       = 1;   // envelope samples per processed sample (natural / current)
+    int   naturalOsRatio = 4;
+    int   envSteps       = 1;      // envelope samples per processed sample (natural / current)
+    int   wantedOsRatio  = 4;      // the cap, or the natural ratio
+    int   averageRatio   = 4;      // how many of the samples reducedOutput averages
+    float filterMix      = 1.0f;   // 0 (or below) the average, 1 the filter
+    bool  reducing       = false;  // reducedOutput gives the output
+
+    FMDecimator decimator;
+    float held[2] {};              // the last averages (later)
+    int   catchLeft = 0, catchLength = 66;            // catchUp: samples to go (-1: the note has not begun)
+    std::array<double, MAX_OPERATORS> owed {};        // cycles
+
+    GlidedValues<numSettings> settings { [this] (int k) { return setting (k); } };   // the values in use are above
 
     static std::array<RateLevelEG::Params, MAX_OPERATORS> makeUnsetParams() noexcept
     {

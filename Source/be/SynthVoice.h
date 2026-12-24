@@ -118,10 +118,12 @@ public:
             for (int k = 0; k <= L; ++k)
                 fadeGain[(size_t) k] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::pi * (float) k / (float) L);
         }
+        noteGainMove.setTiming (0.0025, newRate, 1.0e-5);   // as the Master Volume's
         ampCorr.setTiming (0.0025, newRate, 1.0e-5);    // tau 2.5 ms, every sample
         fenvCorr.setTiming (0.0025, newRate, 1.0e-5);
         corrF.setTiming (0.006, newRate / 16.0, 1.0e-4); // tau 6 ms, every 16 samples (log2)
         corrQ.setTiming (0.006, newRate / 16.0, 1.0e-4);
+        for (auto& k : knob) k.move.setTiming (0.006, newRate / 16.0, 1.0e-4);
         endRamps();
     }
 
@@ -177,11 +179,11 @@ public:
             captureLfoNotes();
         if (blockCtx->lfo != nullptr || fenvSvf)
             startSvfMove (true);
-        noteGain = noteGainStart = noteGainTarget = eval.gain;
-        noteGainPos = mpeRampLength;
+        noteGain = eval.gain;
+        noteGainMove.active = false;
         noteGainOn  = noteMatrix && (noteCtx->gain || eval.gain != 1.0f);
         if (mpeBendCur != 0.0)   // a zero initial sum leaves the FM factors alone
-            mpeSyncFm (mpeEffectiveRatio());
+            mpeSyncFm();
     }
 
     void stopNote (float /*velocity*/, bool allowTailOff) override
@@ -267,11 +269,13 @@ public:
         // Voice stays alive while ANY envelope (OSC / FM ops / Noise) is active,
         // so long FM/Noise releases are not cut off (every envelope keeps the voice alive).
         ampCorrFresh = fenvCorrFresh = false;   // from here a note-off follows the first drawn sample
-        taken = {};   // no note has started where the last one ended: it stopped there
        #if RDH_TEST_HOOKS
         relTracePos = blockCtx->pos + startSample + numSamples;   // where a note-off after this call falls
        #endif
-        if (! anyEnvelopeActive()) { finishNote (startSample); return; }
+        // A voice without a note draws nothing. One whose envelopes went idle between
+        // two calls (its note rested at level 0 and was released there) draws this
+        // one: its filter still rings, and is handed over at the end as always.
+        if (! isVoiceActive()) { finishNote (startSample); return; }
 
         // The legacy path's move: a sounding voice joins it (a note that
         // starts during the move too).
@@ -336,7 +340,8 @@ public:
 
         if (! anyEnvelopeActive())
         {
-            takeFilterState();   // for a note that starts on this voice at the next sample
+            takeFilterState();
+            ringOut (blockCtx->pos + startSample + numSamples);   // the envelopes are at 0, the filter is not
             finishNote (startSample + numSamples);
         }
     }
@@ -422,8 +427,8 @@ public:
         taken = {};
     }
 
-    // Where a voice leaves its filter's ringing when a new note starts on it
-    // (nullptr: it is dropped).
+    // Where a voice leaves its filter's ringing when its note ends or a new one
+    // takes it over (nullptr: it is dropped).
     void setFilterTails (rdh::synth::FilterTails* t) noexcept { filterTails = t; }
 
     // Preparing while no voice sounds (at an unchanged sample rate the
@@ -438,17 +443,8 @@ public:
         legPos = -1;
     }
 
-    // Other coefficients for a voice that does not sound: what its last note
-    // left in the filter belongs to the old ones and is dropped. (If that note
-    // ended with the last block, a note that starts with this one finds `taken`
-    // still: it does not go on with it.)
     void setFilterCoefficients (const juce::IIRCoefficients& c)
     {
-        if (! isVoiceActive() && ! filterHas (c, c))
-        {
-            emptyFilter();
-            taken.moving = true;
-        }
         for (auto& f : iirFilter) f.setCoefficients (c);
     }
 
@@ -530,7 +526,7 @@ public:
         if (lfoPath && blockCtx->lfo != nullptr)   // the LFO path: the values at the block's first multiple of 16
         {
             const auto& c = *blockCtx->lfo;
-            c.filterAt (c.grid, lfoNotes, c.notePath ? lfoNumNotes : 0, baseF, baseQ);
+            lfoFilterAt (c, lfoNotes, c.notePath ? lfoNumNotes : 0, c.grid, baseF, baseQ);
             keepLfoRef (c);
             // From the values looked ahead for that point before the change, not
             // from those in use: a jump of the LFO between the two would go into
@@ -556,6 +552,27 @@ public:
             fineUntil = blockCtx->pos + fineSamples (sr);
         if (fenvHold)
             moveUntil = std::numeric_limits<std::int64_t>::max();   // until endHold
+        beginFilterMove (false);
+    }
+
+    // A matrix source or slot gave a sounding voice that stays on its path
+    // another cutoff or resonance: the difference between the old and the new
+    // values, both with the envelope's present value, goes into the corrections.
+    // Not the coefficients in use, as for a knob: they are some samples old, and
+    // the envelope's own motion since then would be taken for a change to join, in
+    // every block of a wheel that keeps moving.
+    void joinFilterTarget() noexcept
+    {
+        if (! blockCtx->rampsAllowed || ! isVoiceActive() || ! voiceFilterPath)
+            return;
+        cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
+        voiceBase = cutoffSmoothed.getCurrentValue();
+        rdh::synth::Envelope e = filterEnv;
+        const float fenv = (blockCtx->filterEnvOn && filterEnv.isMoving() ? filterEnv.getValue() : e.getNextSample()) + (float) fenvCorr.s2;
+        const float up   = std::exp2f (fenv * filterEnvAmount * 7.0f);
+        const auto  at   = [&] (float base) { return std::log2 ((double) juce::jlimit (20.0f, (float) (getSampleRate() * 0.49), base * up)); };
+        corrF.offset (at (cutoffWas) - at (voiceBase));
+        corrQ.offset (std::log2 ((double) resoWas) - std::log2 ((double) resoTarget));
         beginFilterMove (false);
     }
 
@@ -613,7 +630,9 @@ public:
     // difference to the corrections. Both sides are evaluated with this block's
     // LFO phases and increments, so the difference holds only the compared
     // values (not a rate change, which could put a waveform's jump between
-    // them).
+    // them). The cutoff and the resonance knob move by glides of their own
+    // (KnobGlide): a fixed difference would be wrong once the LFO has moved on,
+    // at the limits and where it adds to a low resonance.
     void lfoFilterBlock() noexcept
     {
         joinHave = false;
@@ -653,8 +672,10 @@ public:
             }
             lfoRef.start = c->start;
             float fP, qP, fC, qC;
-            lfoRef.filterAt (c->grid, lfoRefNotes, lfoRefNumNotes, fP, qP);
-            c->filterAt (c->grid, lfoNotes, nn, fC, qC);
+            lfoFilterAt (lfoRef, lfoRefNotes, lfoRefNumNotes, c->grid, fP, qP);
+            knob[0].to (lfoRef.cutoff, c->cutoff);
+            knob[1].to (lfoRef.resonance, c->resonance);
+            lfoFilterAt (*c, lfoNotes, nn, c->grid, fC, qC);
             const double dF = std::log2 ((double) fP) - std::log2 ((double) fC);
             const double dQ = std::log2 ((double) qP) - std::log2 ((double) qC);
             joinF = fP;
@@ -718,12 +739,28 @@ public:
     // processor forces a coefficient resync when the path deactivates.
     void setFilterTarget (float cutoffHz, float reso, bool active)
     {
-        voiceFilterPath = active;
+        voiceFilterPath   = active;
+        filterTargetMoved = active && (! juce::exactlyEqual (cutoffHz, cutoffSmoothed.getTargetValue()) || ! juce::exactlyEqual (reso, resoTarget));
+        cutoffWas = cutoffSmoothed.getTargetValue();
+        resoWas   = resoTarget;
         if (active)
         {
             cutoffSmoothed.setTargetValue (cutoffHz);
             resoTarget = reso;
         }
+    }
+
+    // This block gave the voice another cutoff or resonance: a knob, or a matrix
+    // source or slot.
+    bool isFilterTargetMoved() const noexcept { return filterTargetMoved; }
+
+    // Every block, after the FM and noise setters and the voice's own matrix
+    // values: a sounding voice moves to what changed.
+    void applyFmAndNoiseSettings() noexcept
+    {
+        const bool glide = blockCtx->rampsAllowed && isVoiceActive();
+        fmEngine.applySettings (glide);
+        noiseGen.applySettings (glide);
     }
 
     //==========================================================================
@@ -944,7 +981,7 @@ public:
     }
 
     // Block start, per-note evaluation off: a note gain still applied moves
-    // to 1 over L samples, then the voice stops applying it.
+    // to 1, then the voice stops applying it.
     void noteMatrixOff() noexcept
     {
         if (noteGainOn)
@@ -1018,7 +1055,7 @@ public:
     double probeOscPhase (int u, int o) const noexcept           { return phase[u][o]; }
     void   probeSetOscPhase (int u, int o, double p) noexcept    { phase[u][o] = p; }
     // Each renderSamples call since the last take: its position in the
-    // block, length, bend (semitones) and the (capped) factor used.
+    // block, length, bend (semitones) and the factor used.
     struct ProbeSegment { int start = 0, length = 0; double semitones = 0.0, ratio = 1.0; };
     std::vector<ProbeSegment> probeTakeSegments() { auto s = probeSegments; probeSegments.clear(); return s; }
     double probeMpeTarget()  const noexcept { return mpeBendTarget; }
@@ -1034,8 +1071,8 @@ public:
              + " bend=" + juce::String (mpe.bend)
              + " pres=" + juce::String (mpe.pressure, 4) + " slide=" + juce::String (mpe.slide, 4)
              + " slidetot=" + juce::String (getNoteSlideTotal(), 4)
-             + " gain=" + juce::String (noteGain, 6) + "/" + juce::String (noteGainTarget, 6)
-             + ":" + juce::String (juce::jmax (0, mpeRampLength - noteGainPos)) + " gon=" + juce::String (noteGainOn ? 1 : 0)
+             + " gain=" + juce::String (noteGain, 6) + "/" + juce::String (noteGainMove.active ? noteGainMove.target : (double) noteGain, 6)
+             + ":" + juce::String (noteGainMove.active ? 1 : 0) + " gon=" + juce::String (noteGainOn ? 1 : 0)
              + " semi=" + juce::String (mpeBendCur, 6) + "/" + juce::String (mpeBendTarget, 6)
              + " ramp=" + juce::String (mpeRampActive ? 1 : 0) + ":" + juce::String (mpeRampStep);
     }
@@ -1056,6 +1093,22 @@ private:
     // A move or correction is under way (see renderSamples).
     bool renderRamping (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
                         double sr, double baseF, float gainScale) noexcept
+    {
+        // FM or noise settings on their way: one sample at a time, so that the
+        // loops stay as they are.
+        int done = 0;
+        for (; done < n && (fmEngine.isMoving() || noiseGen.isMoving()); ++done)
+        {
+            fmEngine.step();
+            noiseGen.step();
+            if (renderMoving (target, targetStart + done, 1, absStart + done, sr, baseF, gainScale))
+                return true;
+        }
+        return done < n && renderMoving (target, targetStart + done, n - done, absStart + done, sr, baseF, gainScale);
+    }
+
+    bool renderMoving (juce::AudioBuffer<float>& target, int targetStart, int n, int absStart,
+                       double sr, double baseF, float gainScale) noexcept
     {
         if (fenvHold)
             return renderHeld (target, targetStart, n, absStart, sr, baseF, gainScale);
@@ -1207,8 +1260,8 @@ private:
     // steps: k + 1, current = start + (target - start) * min (1, 16 k / L),
     // r = 16. r carries over between calls, and the ramp ends after the
     // segment in which min (...) reached 1. With the ramp done and the factor
-    // constant the rest is one call. Before each call the (capped) factor
-    // goes to the oscillators and, when it changed, to the FM engine.
+    // constant the rest is one call. Before each call the factor goes to the
+    // oscillators and, when it changed, to the FM engine.
     // Returns as renderSamples; the caller ends the note once, at the end.
     RDH_NOINLINE bool renderMpeSegments (juce::AudioBuffer<float>& buffer, int startSample, int numSamples,
                                          double sr, float gainScale) noexcept
@@ -1230,8 +1283,8 @@ private:
                 mpeRampLeft = 16;
             }
             const int len = segmented ? juce::jmin (mpeRampLeft, numSamples - done) : numSamples - done;
-            const double r = mpeEffectiveRatio();
-            mpeSyncFm (r);
+            const double r = mpeBendRatio;
+            mpeSyncFm();
            #ifdef RDH_ENGINE_PROBES
             probeSegments.push_back ({ startSample + done, len, mpeBendCur, r });
            #endif
@@ -1246,7 +1299,7 @@ private:
                 const bool ended = ramping()
                                  ? renderRamping (work, 0, len, startSample + done, sr, baseFreqHz * pitchModFactor * r, gainScale)
                                  : renderSamples (work, 0, len, startSample + done, sr, baseFreqHz * pitchModFactor * r, gainScale);
-                if (noteGainPos >= mpeRampLength)          // settled: one gain for the segment
+                if (! noteGainMove.active)                 // settled: one gain for the segment
                 {
                     for (int i = 0; i < len; ++i)
                         noteWork[(size_t) i] *= noteGain;
@@ -1255,13 +1308,8 @@ private:
                 {
                     for (int i = 0; i < len; ++i)
                     {
-                        if (noteGainPos < mpeRampLength)
-                        {
-                            ++noteGainPos;
-                            noteGain = noteGainPos >= mpeRampLength
-                                         ? noteGainTarget
-                                         : noteGainStart + (noteGainTarget - noteGainStart) * (float) noteGainPos / (float) mpeRampLength;
-                        }
+                        if (noteGainMove.active)
+                            noteGain = (float) noteGainMove.step();
                         noteWork[(size_t) i] *= noteGain;
                     }
                 }
@@ -1347,19 +1395,19 @@ private:
         return e;
     }
 
-    // A new note gain target: a linear move over L samples from the current
-    // value. `keepOn`: a note Volume slot exists; without one the gain stops
-    // being applied once it is back at 1.
+    // A new note gain target, moved to as the Master Volume. `keepOn`: a note
+    // Volume slot exists; without one the gain stops being applied once it is
+    // back at 1.
     void setNoteGainTarget (float target, bool keepOn) noexcept
     {
-        if (! juce::exactlyEqual (target, noteGainTarget))
+        if (! blockCtx->rampsAllowed)   // switched at zero output
         {
-            noteGainStart  = noteGain;
-            noteGainTarget = target;
-            noteGainPos    = 0;
+            noteGainMove.active = false;
+            noteGain = target;
         }
-        const bool settled = noteGainPos >= mpeRampLength && juce::exactlyEqual (noteGain, 1.0f);
-        noteGainOn = keepOn || ! settled;
+        else if (noteGainMove.active || ! juce::exactlyEqual (target, noteGain))
+            noteGainMove.moveTo ((double) noteGain, (double) target);
+        noteGainOn = keepOn || noteGainMove.active || ! juce::exactlyEqual (noteGain, 1.0f);
     }
 
     float mpeMasterSlide() const noexcept
@@ -1392,27 +1440,14 @@ private:
         return rdh::synth::MpeState::bendToUnit (z.masterBend) * (double) z.masterRange;
     }
 
-    // The bend's frequency factor, capped so that the oscillator's base
-    // frequency stays at or below 0.45 sr (with room for a positive pitch
-    // envelope): the oscillator phase steps below 1 even with unison detune.
-    double mpeEffectiveRatio() const noexcept
+    // The FM operators get matrix pitch x bend (as float) when the bend factor
+    // differs from the one they have.
+    void mpeSyncFm() noexcept
     {
-        if (mpeBendRatio == 1.0)
-            return 1.0;
-        const double fMax = 0.45 * getSampleRate()
-                          / std::exp2 ((double) juce::jmax (0.0f, pitchEnvAmountSemitones) / 12.0);
-        const double base = baseFreqHz * pitchModFactor;
-        return base * mpeBendRatio > fMax ? fMax / base : mpeBendRatio;
-    }
-
-    // The FM operators get matrix pitch x bend (as float) when the capped bend
-    // factor differs from the one they have.
-    void mpeSyncFm (double r) noexcept
-    {
-        if (juce::exactlyEqual (r, mpeAppliedRatio))
+        if (juce::exactlyEqual (mpeBendRatio, mpeAppliedRatio))
             return;
-        mpeAppliedRatio = r;
-        fmEngine.setPitchRatioFactors ((float) ((double) fmMatrixPitch * r), fmMatrixRatios.data());
+        mpeAppliedRatio = mpeBendRatio;
+        fmEngine.setPitchRatioFactors ((float) ((double) fmMatrixPitch * mpeBendRatio), fmMatrixRatios.data());
     }
 
     void finishNote (int offset) noexcept
@@ -1460,7 +1495,10 @@ private:
 
     // A correction or move is under way: the block is drawn by renderRamping
     // (renderSamples<true, Lfo>).
-    bool ramping() const noexcept { return ampCorr.active || fenvCorr.active || filterMoving; }
+    bool ramping() const noexcept
+    {
+        return ampCorr.active || fenvCorr.active || filterMoving || fmEngine.isMoving() || noiseGen.isMoving();
+    }
 
     //==========================================================================
     // Filter moves (parameter changes while the note sounds). While the
@@ -1635,6 +1673,7 @@ private:
         filterMoving = true;
         filterMoveLegacy = false;
         lfoPath = blockCtx->lfo != nullptr;
+        for (auto& k : knob) k.move.stop();
         dfLoad = true;
         dfNote = noteStart && fenvSvf;
         svfOn = false;
@@ -1659,7 +1698,8 @@ private:
         fenvSvf = true;
         if (! (lfoPath && filterMoving && ! filterMoveLegacy))
         {
-            beginVoiceFilterMove (false, false);
+            beginVoiceFilterMove (filterTargetMoved, false);
+            filterTargetMoved = false;   // joined with it: not once more in this block
             if (! filterMoving || filterMoveLegacy)
                 fenvSvf = false;
             else if (dfWarm >= 2 && ! svfOn)   // a direct form I move was running: its history becomes the filter's state
@@ -1785,6 +1825,7 @@ private:
     {
         svfHaveNext = false;   // looked ahead without the LFO: not a start for beginVoiceFilterMove
         lfoPath = true;
+        for (auto& k : knob) k.move.stop();
         beginVoiceFilterMove (false, false);
         if (! filterMoving || filterMoveLegacy)
             lfoPath = false;
@@ -1796,6 +1837,28 @@ private:
         if (lfoPath)
             traceFilterEvent (blockCtx->pos, "enter");
        #endif
+    }
+
+    // A context's cutoff and resonance for this voice at running position `at`.
+    // After a change of the cutoff or resonance knob the filter moves, in log2,
+    // from what the old knob value gives there to what the new one gives, each
+    // with the LFO and within the limits: where the LFO holds both at a limit
+    // the filter stays at it.
+    void lfoFilterAt (const rdh::synth::LfoFilterContext& c, const rdh::synth::LfoFilterContext::NoteTerm* notes, int numNotes,
+                      std::int64_t at, float& cutoffHz, float& reso) const noexcept
+    {
+        const auto m = c.matrixAt (at, notes, numNotes);
+        c.with (m, c.cutoff, c.resonance, cutoffHz, reso);
+        if (knob[0].move.active || knob[1].move.active)
+            knobsAt (c, m, cutoffHz, reso);
+    }
+
+    RDH_NOINLINE void knobsAt (const rdh::synth::LfoFilterContext& c, rdh::synth::LfoFilterContext::Matrix m, float& cutoffHz, float& reso) const noexcept
+    {
+        float f, q;
+        c.with (m, knob[0].from, knob[1].from, f, q);
+        cutoffHz = juce::jlimit (20.0f, c.cutoffMax, knob[0].between (f, cutoffHz));
+        reso     = juce::jlimit (0.1f, 10.0f, knob[1].between (q, reso));
     }
 
     // The LFO no longer moves the filter: on the voice filter path the move is
@@ -1875,34 +1938,38 @@ private:
         return blockCtx->filterEnvOn ? filterHas (own (fenv), own (fenv)) : filterHas (own (0.0f), own (1.0f));
     }
 
-    // A note start: the voice's filter still holds what its last note left. A
-    // note that begins with other or moving coefficients, or with another gain
-    // than the filter was last heard with (the gain comes after the filter),
-    // starts from an empty filter, as on a voice that has never sounded. What a
-    // note left that is taken over, or that has ended at this very sample, rings
-    // out by itself; what one left that ended earlier is dropped.
+    // A note start: the voice's filter is empty, or still holds what the note
+    // that it takes over left. A note that begins with other or moving
+    // coefficients, or with another gain than the filter was heard with (the
+    // gain comes after the filter), starts from an empty filter, as on a free
+    // voice; what the old note left rings out by itself.
     void startFilter (double newGain) noexcept
     {
         const double heardWith = taken.live ? taken.gain : noteGainOn ? (double) noteGain : 1.0;
         if (taken.moving || ! juce::exactlyEqual (heardWith, newGain) || ! goesOnWithFilter())
-        {
-            if (taken.live && filterTails != nullptr)
-            {
-                filterTails->add (taken.a1, taken.a2, taken.y0, taken.y1);
-               #if RDH_TEST_HOOKS
-                traceFilterEvent (blockCtx->pos, "tail");
-               #endif
-            }
-            emptyFilter();
-        }
+            ringOut (blockCtx->pos);
         taken = {};
     }
 
-    // A hard stop or a note's end, before anything is reset: the next two
-    // outputs of the sounding voice's filter without input, in the form it has
-    // now, with the voice's gain. They are for a note that starts on the voice
-    // at the very next sample (startFilter); without one they are dropped (the
-    // next call, an auto reduce fade's end, a new sample rate).
+    // What takeFilterState has taken goes on without the voice, from its next
+    // sample (at `pos`), and the voice's filter is empty.
+    void ringOut ([[maybe_unused]] std::int64_t pos) noexcept
+    {
+        if (taken.live && filterTails != nullptr)
+        {
+            filterTails->add (taken.a1, taken.a2, taken.y0, taken.y1);
+           #if RDH_TEST_HOOKS
+            traceFilterEvent (pos, "tail");
+           #endif
+        }
+        dropFilterState();
+    }
+
+    // The end of a note (ringOut) or a hard stop, before anything is reset: the
+    // next two outputs of the sounding voice's filter without input, in the form
+    // it has now, with the voice's gain. After a hard stop a new note that takes
+    // the voice over follows at once (startFilter); without one they are dropped
+    // (an auto reduce fade's end, a new sample rate).
     RDH_NOINLINE void takeFilterState() noexcept
     {
         taken = {};
@@ -1973,7 +2040,7 @@ private:
     {
         float fC = voiceBase, qC = resoTarget;
         if (const auto* lc = blockCtx->lfo)
-            lc->filterAt (at, lfoNotes, lc->notePath ? lfoNumNotes : 0, fC, qC);
+            lfoFilterAt (*lc, lfoNotes, lc->notePath ? lfoNumNotes : 0, at, fC, qC);
         const float  eff = juce::jlimit (20.0f, (float) (sr * 0.49), fC * std::exp2f (fenv * filterEnvAmount * 7.0f));
         const double fq  = corrF.active ? juce::jlimit (20.0, sr * 0.49, std::exp2 (std::log2 ((double) eff) + corrF.s2)) : (double) eff;
         const double qq  = corrQ.active ? juce::jlimit (0.1, 10.0, std::exp2 (std::log2 ((double) qC) + corrQ.s2)) : (double) qC;
@@ -2095,6 +2162,7 @@ private:
         {
             if (corrF.active) corrF.step();
             if (corrQ.active) corrQ.step();
+            for (auto& k : knob) k.step();
         }
         if (dfWarm < 2)   // entering: two samples as the transposed form, collecting the history
         {
@@ -2312,7 +2380,7 @@ private:
     double mpeBendStart    = 0.0;
     double mpeBendTarget   = 0.0;
     double mpeBendRatio    = 1.0;   // exp2 (mpeBendCur / 12)
-    double mpeAppliedRatio = 1.0;   // capped ratio last given to the FM engine
+    double mpeAppliedRatio = 1.0;   // the ratio last given to the FM engine
     int    mpeRampLength   = 221;   // lround (0.005 sr)
     int    mpeRampStep     = 0;     // k
     int    mpeRampLeft     = 0;     // samples left in the current 16-sample segment
@@ -2338,9 +2406,7 @@ private:
     const rdh::synth::NoteMatrixContext* noteCtx = nullptr;
     bool   noteGainOn     = false;   // segments draw into noteWork and apply noteGain
     float  noteGain       = 1.0f;
-    float  noteGainStart  = 1.0f;
-    float  noteGainTarget = 1.0f;
-    int    noteGainPos    = 221;     // samples of the current move done (>= L: settled)
+    rdh::synth::TwoPoleGlide noteGainMove;
     std::array<float, 16> noteWork {};
 
     // Parameter changes while the note sounds; after the existing members so
@@ -2355,6 +2421,8 @@ private:
     rdh::synth::Envelope fenvOldCopy;
     double fenvLastDelta = 0.0;
     bool   fenvCorrFresh = false;
+    bool   filterTargetMoved = false;   // in this block (setFilterTarget), and the values before
+    float  cutoffWas = 8000.0f, resoWas = 1.0f;
     // Filter moves: direct form I state and coefficients, the legacy move's
     // copies, the voice's own log2 corrections, and positions.
     bool   filterMoving = false, filterMoveLegacy = false, dfFirst = false;
@@ -2391,15 +2459,62 @@ private:
     bool fenvSvf = false, dfNote = false, fenvHold = false, heldFirst = false;
     std::uint8_t heldStep = 16;
     int  svfMask = 7;
+    // The cutoff and the resonance knob on the LFO path: a glide in log2 that
+    // keeps its value and speed when the knob moves on (automation in short
+    // blocks), and the knob value it comes from. Both ways onto the path begin
+    // without one.
+    struct KnobGlide
+    {
+        rdh::synth::TwoPoleGlide move;
+        float from = 0.0f;
+
+        void to (float was, float now) noexcept
+        {
+            if (juce::exactlyEqual (was, now))
+                return;
+            move.moveTo (std::log2 ((double) was), std::log2 ((double) now));
+            begin();
+        }
+
+        // Every 16 samples. A speed kept from an earlier change can carry the
+        // glide on past where it came from, or past the target: then it comes
+        // from where it is, so the filter stays between two values that a knob
+        // value gives.
+        void step() noexcept
+        {
+            if (! move.active)
+                return;
+            move.step();
+            const double d = move.s2 - move.target;
+            if (d * start <= 0.0 || std::abs (d) > std::abs (start))
+                begin();
+        }
+
+        // Between what `from` and what the knob's new value give, in log2.
+        float between (float a, float b) const noexcept
+        {
+            return move.active && std::abs (start) > 0.0 ? (float) (b * std::exp2 ((move.s2 - move.target) / start * std::log2 ((double) a / b))) : b;
+        }
+
+    private:
+        void begin() noexcept
+        {
+            start = move.s2 - move.target;
+            from  = (float) std::exp2 (move.s2);
+        }
+
+        double start = 0.0;
+    };
+    KnobGlide knob[2];
     // The old settings' filter values at the block's first multiple of 16, and
     // the corrections before the join (lfoFilterBlock -> beginVoiceFilterMove).
     bool   joinHave = false;
     float  joinF = 0.0f, joinQ = 0.0f, fenvAmountWas = 0.0f;
     double joinS2F = 0.0, joinS2Q = 0.0;
-    // What a hard stop or a note's end found in the filter (takeFilterState), for
-    // a note that starts there: whether there was a sounding note and whether a
-    // move was under way, the coefficients, the next two outputs, the gain they
-    // were heard with.
+    // What the end of a note or a hard stop found in the filter
+    // (takeFilterState): whether there was a sounding note and whether a move was
+    // under way, the coefficients, the next two outputs, the gain they were heard
+    // with.
     struct TakenFilter
     {
         bool   live = false, moving = false;

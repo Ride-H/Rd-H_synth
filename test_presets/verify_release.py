@@ -19,6 +19,9 @@
   5. 全 16 ボイスを使う和音が鳴り終わった後の 1 音が、和音の無いときの同じ音と、サンプルまで一致すること: ピッチエンベロープ
      （±12 半音）のアタックの途中・ディケイの途中で離した和音、フィルターエンベロープのディケイの途中で離した和音。
   6. FM / ノイズを、和音を押さえている間に切り、鳴り終わってから入れ直しても、鍵を押すまで音が出ないこと。
+  7. 低いカットオフの音の終わり（サイン・リリース 20 / 50 ms・8 音の和音と 1 音・離鍵の時刻 4 点）: リリースの終わりの 5 ms 前から
+     後の 1〜8 kHz 帯の最大が -60 dBFS 以下。同じ和音をすぐ後にもう一度弾いた最初の 50 ms も -60 dBFS 以下。フィルターの響きは
+     アンプのエンベロープが終わった後も自然に消えるまで続き、最後は 0 になる（1 秒後からの出力が 0）。
   どの検査も、対象の音が鳴っていることを確かめる（無音で通らない）。
 """
 import array
@@ -280,6 +283,36 @@ def main():
             ok = len(x) == n and max(abs(v) for v in x[:off]) > 1e-2 and max(abs(v) for v in x[int(0.7 * SR):]) > 1e-2
             rest = max(abs(v) for v in x[int(0.2 * SR):int(0.7 * SR)]) if ok else float("inf")
             check(ok and rest == 0.0, "%s: peak before the next note %.2g" % (label, rest))
+
+        print("== 7. the end of a note at a low cutoff, and the same chord again: band 1-8 kHz (limit -60 dBFS)")
+        chord = (33, 35, 36, 38, 40, 41, 43, 45)
+        low = {"attack": 0.02, "filter_env_attack": 0.005, "filter_env_decay": 0.2, "filter_env_sustain": 0.6, "filter_env_release": 0.3}
+        for cut, q, amount, rel in ((1000.0, 1.0, -1.0, 0.02), (1000.0, 1.0, -1.0, 0.05), (500.0, 0.71, -0.5, 0.02),
+                                    (500.0, 0.71, -0.5, 0.05), (200.0, 1.0, 0.0, 0.02), (100.0, 5.0, 0.0, 0.05)):
+            for keys in (chord, (45,)):
+                worst, rest = 0.0, 0.0
+                for k in range(4):
+                    off = int(0.25 * SR) + 97 * k
+                    end = off + int(rel * SR)
+                    secs = (end + int((1.1 if k == 0 else 0.15) * SR)) / SR
+                    p = dict(BASE, **dict(low, filterCutoff=cut, filterResonance=q, filter_env_amount=amount, release=rel))
+                    x = render_notes(r, work, p, secs, block, note_events(160, keys) + note_events(off, keys, False))
+                    ok = len(x) > end and max(abs(v) for v in x[off - 2205:off]) > 1e-2
+                    worst = max(worst, max(abs(v) for v in band(x[:end + int(0.15 * SR)])[end - int(0.005 * SR):])) if ok else float("inf")
+                    if k == 0 and ok:
+                        rest = max(abs(v) for v in x[end + SR:])
+                check(worst <= 1e-3 and rest == 0.0, "cutoff %g, Q %g, amount %+g, release %g ms, %d note(s): %.1f dBFS, after 1 s %.2g"
+                      % (cut, q, amount, rel * 1000, len(keys), db(worst), rest))
+        for q in (1.0, 2.0, 5.0):
+            worst, again = 0.0, 160 + 512 * 30
+            for k in range(4):
+                off = int(0.2 * SR) + 97 * k
+                p = dict(BASE, **dict(low, filterCutoff=200.0, filterResonance=q, release=0.02))
+                x = render_notes(r, work, p, (again + int(0.1 * SR)) / SR, block,
+                                 note_events(160, chord) + note_events(off, chord, False) + note_events(again, chord))
+                ok = len(x) > again and max(abs(v) for v in x[again + 2205:]) > 1e-2
+                worst = max(worst, max(abs(v) for v in band(x)[again:again + int(0.05 * SR)])) if ok else float("inf")
+            check(worst <= 1e-3, "the chord again, cutoff 200, Q %g: %.1f dBFS" % (q, db(worst)))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)

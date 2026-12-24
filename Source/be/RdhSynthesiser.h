@@ -114,7 +114,7 @@ public:
     }
 
     // Once, after the voices are added (message thread): where a voice leaves
-    // its filter's ringing when a new note starts on it.
+    // its filter's ringing when its note ends or a new one takes it over.
     void attachFilterTails() noexcept
     {
         for (int i = 0; i < voices.size(); ++i)
@@ -122,8 +122,14 @@ public:
     }
 
     // At a new sample rate, and at a switch at zero output.
-    void clearFilterTails() noexcept      { filterTails.clear(); }
+    void clearFilterTails() noexcept      { filterTails.clear(); looseTails.clear(); }
     bool filterTailsRing() const noexcept { return ! filterTails.empty(); }
+    // At a preset load while no voice sounds: what still rings belongs to the old
+    // preset. From here on it is added after the volume, `volume` being the one it
+    // is heard with now, and no later change of the volume reaches it.
+    void loosenFilterTails (double volume) noexcept { filterTails.moveTo (looseTails, volume); }
+    bool looseTailsRing() const noexcept  { return ! looseTails.empty(); }
+    void renderLooseTails (juce::AudioBuffer<float>& buffer) noexcept { looseTails.render (buffer, 0, buffer.getNumSamples()); }
 
     // Audio thread, block start: the mpe_enable and mpe_bend_range parameters.
     // Switching releases every note (tail-off) and resets the MPE state; a new
@@ -197,8 +203,8 @@ protected:
     using juce::Synthesiser::renderVoices;
     void renderVoices (juce::AudioBuffer<float>& buffer, int startSample, int numSamples) override
     {
+        filterTails.render (buffer, startSample, numSamples);   // first: a note that ends in this call leaves its tail for the next
         juce::Synthesiser::renderVoices (buffer, startSample, numSamples);
-        filterTails.render (buffer, startSample, numSamples);
     }
 
     void handleMidiEvent (const juce::MidiMessage& m) override
@@ -609,6 +615,7 @@ private:
 
     int voiceLimit = kMaxVoices;
     rdh::synth::FilterTails filterTails;
+    rdh::synth::FilterTails looseTails;   // what still rang at a preset load: drawn past the volume
 
     bool                     mpeOn    = false;
     int                      mpeRange = rdh::synth::MpeZone::kDefaultPerNoteRange;

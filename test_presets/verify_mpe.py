@@ -12,7 +12,8 @@ MPE(MIDI Polyphonic Expression)を検証する。
   2. MPE をオンにしても、ch1 だけで弾き、表現のメッセージが無ければ、オフと一致する
   3. メンバーチャンネルのピッチベンドはそのノートだけに効く(既定の幅 48 半音、
      RPN 0 で幅を変えられる)。マスターチャンネル(ch1)のベンドは幅 2 で全ノートに足される
-  4. ベンドは 5 ms の直線で滑らかに移り、ノートの前に送ったベンドは最初から効く
+  4. ベンドは 5 ms の直線で滑らかに移り、ノートの前に送ったベンドは最初から効く。
+     ピッチエンベロープを使う高いノートでも、中央から少し動かしただけで音程が下がらない
   5. MCM(RPN 6)でゾーンが変わり、ゾーンの外のノートは表現なしで鳴る
   6. 離鍵したノートは、その後のメンバーチャンネルのベンドに追従しない
   7. 内蔵プリセット "MPE Expressive": Note Pressure → 音量(0 で 0.2 倍)と
@@ -162,6 +163,17 @@ def main():
     _, out, _ = run(r, sine, ["--secs", "0.05", "--trace-mpe"] + ON + ev(400, 2, "pb", 16383) + ev(400, 2, "noteon", 60, 100), raw=False)
     v0 = [v for v in voices(out, 0) if v["note"] == "60"][0]
     check(abs(float(v0["semi"].split("/")[0]) - 48.0) < 1e-5, "bend before the note: 48 semitones from the start")
+    high = os.path.join(work, "high.rdhs")
+    only_fm = {"sustain": 0.0, "decay": 0.001, "fm_enable": 1, "fm_output_level": 0.3, "fm_algorithm": 3, "fm_op1_ratio": 1.0, "fm_op1_level": 1.0, "fm_op1_sustain": 1.0,
+               "fm_op2_level": 0.0, "fm_op3_level": 0.0, "fm_op4_level": 0.0}
+    pressed = {"mod_slot0_enable": 1, "mod_slot0_source": 5, "mod_slot0_dest": 4, "mod_slot0_curve": 0, "mod_slot0_amount": 0.5}
+    for sound, more in (("the oscillator", {}), ("the FM", only_fm), ("the oscillator with a volume of its own", pressed)):
+        write_preset(high, sine, dict(more, pitchEnvAmount=24, pitchEnvAttack=0.005))
+        for value, at in ((8192, 0), (8193, 0), (8193, 8000)):
+            x, _, _ = run(r, high, secs + ON + ev(0, 2, "cp", 127) + (ev(0, 2, "pb", value) if at == 0 else []) + ev(0, 2, "noteon", 120, 100) + (ev(at, 2, "pb", value) if at else []))
+            c = cents(freq(x, 13230, 17640), hz(120))
+            check(abs(c) <= 5.0, "note 120 after its pitch envelope of +24, %s, bend value %d %s: %+.1f cents"
+                  % (sound, value, "before the note" if at == 0 else "while it sounds", c))
 
     print("== 5. zones (MCM)")
     _, out, _ = run(r, sine, ["--secs", "0.05", "--trace-mpe"] + ON + ["--rpn", "@0", 1, 6, 7, "-", "--rpn", "@0", 16, 6, 5, "-"]

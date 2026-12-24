@@ -157,6 +157,21 @@ struct LfoFilterContext
     // Cutoff (Hz) and resonance at running position `pos`.
     void filterAt (std::int64_t pos, const NoteTerm* notes, int numNotes, float& cutoffHz, float& reso) const noexcept
     {
+        with (matrixAt (pos, notes, numNotes), cutoff, resonance, cutoffHz, reso);
+    }
+
+    // The matrix's part of them: a factor on the cutoff, and what the resonance gets.
+    struct Matrix { float cutoffFactor, resoAdd; };
+
+    // The two with this part, for these values of the knobs.
+    void with (Matrix m, float cutoffKnob, float resoKnob, float& cutoffHz, float& reso) const noexcept
+    {
+        cutoffHz = juce::jlimit (20.0f, cutoffMax, cutoffKnob * m.cutoffFactor);
+        reso     = juce::jlimit (0.1f, 10.0f, resoKnob + m.resoAdd);
+    }
+
+    Matrix matrixAt (std::int64_t pos, const NoteTerm* notes, int numNotes) const noexcept
+    {
         float aggC = 0.0f, aggR = 0.0f;
         for (int k = 0; k < numTerms; ++k)
         {
@@ -171,8 +186,7 @@ struct LfoFilterContext
         }
         const float cutOct  = juce::jlimit (-1.0f, 1.0f, aggC) * 4.0f;
         const float resoAdd = juce::jlimit (-1.0f, 1.0f, aggR) * 5.0f;
-        cutoffHz = juce::jlimit (20.0f, cutoffMax, cutoff * std::exp2f (cutOct));
-        reso     = juce::jlimit (0.1f, 10.0f, resonance + resoAdd);
+        return { std::exp2f (cutOct), resoAdd };
     }
 
     // The fields that decide the values apart from the LFOs' phases and rates

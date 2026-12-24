@@ -208,9 +208,9 @@ def main():
             check("chord, amount 0 -> %.1f, cutoff %.0f, Q %.3g" % (amount, ov.get("filterCutoff", 2000.0), ov.get("filterResonance", 0.707)),
                   x, 512 * k - ms(5), 512 * k + ms(50), limits, plain, depth)
         print("== 9. the same chord again after its voices have ended, amount -0.5, amp release 20 ms")
-        t1, t2, n = 160, 160 + 512 * 24, ms(200)
+        t1, t2, n = 160, 160 + 512 * 60, ms(200)   # well after the first chord's filters have rung out
         x = render(r, work, dict(filter_env_amount=-0.5, filterCutoff=500.0, filterResonance=2.0, release=0.02),
-                   [(t + d, k, on) for t in (t1, t2) for d, on in ((0, True), (n, False)) for k in CHORD], 0.6)
+                   [(t + d, k, on) for t in (t1, t2) for d, on in ((0, True), (n, False)) for k in CHORD], 1.0)
         if x is None:
             report(False, "render failed")
         else:

@@ -17,6 +17,9 @@
   3. ノコギリ波を 1 音鳴らしたまま、フィルターの設定が大きく違うプリセットに切り替える。切替から 0.25 秒のピークが、
      切替の前のピークと、新しいプリセットだけで同じ音を弾いた描画のピークの、大きいほうの 2 倍（+6 dB）以下であること。
      （以前のビルドは +17.8〜+40.8 dB。最大は +19.5 dBFS。）
+  4. 低いカットオフの音が終わり、フィルターの響きだけが残っている間にプリセットを読み込み、3 ms 後に次のノートを弾く。次の
+     ノートは新しいプリセットだけで弾いた音と、響きは読み込まないときの響きと、どちらも -80 dBFS まで同じであること。
+     （以前のビルドは、FM の比と LFO の Retrig を前のプリセットから取ることがあった。）
 """
 import array
 import math
@@ -153,6 +156,28 @@ def main():
             before, alone, after = (max(abs(v) for v in s) for s in (x[:load], y, x[load:load + SR // 4])) if ok else (0.0, 0.0, 1e9)
             check(ok and before > 0.05 and after <= 2.0 * max(before, alone),
                   "%s: peak %.3f FS (before %.3f, the new preset by itself %.3f)" % (name, after, before, alone))
+
+        print("== 4. a preset loaded while only the last note's filter still rings: the next note is the new preset's, the ringing goes on")
+        low = dict(BASE, waveType=2, release=0.004, filterCutoff=120.0, filterResonance=8.0, volume=0.5, lfo1_rate=3.0, lfo1_depth=1.0,
+                   mod_slot0_enable=1, mod_slot0_source=0, mod_slot0_dest=3, mod_slot0_curve=0, mod_slot0_amount=0.01)
+        fm = {"fm_enable": 1, "fm_algorithm": 0, "fm_output_level": 0.5, "fm_op1_level": 0.7, "fm_op1_ratio": 3.0, "fm_op1_sustain": 1.0,
+              "fm_op2_level": 0.3, "fm_op2_ratio": 2.0, "fm_op2_sustain": 1.0}
+        lfo = {"lfo1_rate": 1.5, "lfo1_depth": 1.0, "lfo1_retrig": 1, "mod_slot0_enable": 1, "mod_slot0_source": 0, "mod_slot0_dest": 3,
+               "mod_slot0_curve": 0, "mod_slot0_amount": 0.25}
+        load = -(-int(0.3 * SR) // BLOCK) * BLOCK
+        first = ["--midi2", "@160", "1", "noteon", "45", "110", "--midi2", "@%d" % (load - 700), "1", "noteoff", "45", "0"]
+        second = ["--midi2", "@%d" % (load + 132), "1", "noteon", "76", "100", "--midi2", "@%d" % (load + 8000), "1", "noteoff", "76", "0"]
+        level = lambda v: 20 * math.log10(max(max(abs(s) for s in v), 1e-15))   # noqa: E731
+        write_preset(a, low)
+        for name, new in (("FM of other ratios", fm), ("an LFO with Retrig on the pitch", lfo), ("a louder one", {"volume": 1.0}), ("a quieter one", {"volume": 0.05})):
+            b = os.path.join(work, "b.rdhs")
+            write_preset(b, dict(BASE, **{"volume": 0.5, **new}))
+            runs = [render(r, work, *job) for job in ((a, first + second, b), (a, first, b), (b, second), (a, first))]
+            ok = all(c == 0 and len(v) == SR and all(math.isfinite(s) for s in v) for v, c in runs)
+            both, ring, note, alone = (v[load:load + SR // 4] for v, _ in runs)      # up to the note-off's end: --midload loads again at 80 %
+            check(ok and level(alone) > -45 and level(note) > -50 and level([p - q - s for p, q, s in zip(both, ring, note)]) <= -80
+                  and level([p - q for p, q in zip(ring, alone)]) <= -80,
+                  "%s: the note differs by %.1f dBFS, the ringing (%.1f dBFS) by %.1f" % (name, level([p - q - s for p, q, s in zip(both, ring, note)]), level(alone), level([p - q for p, q in zip(ring, alone)])))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)
