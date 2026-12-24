@@ -10,6 +10,9 @@
   1. サイン波の和音（ノート 33〜45、55〜110 Hz）を鳴らしたまま、サステイン（1.0→0・リリース中に 1.0→0）・カットオフ
      （20000→300）・レゾナンス（0.707→10、カットオフ 2000）・OSC 2 の有効・ユニゾン（1→4）・音量（0.7→0）を変える。
      フィルターエンベロープを使う音色でも、カットオフ（2000→500）と、エンベロープの量を 0 にする変更を確かめる。
+     FM だけの音（1 音にサイン 1 本）の出力レベル・オペレーターのレベル・サステイン・フィードバック・変調のレベル、
+     Mod Matrix でベロシティやモジュレーションホイールがカットオフ・レゾナンス・音量・オペレーターのレベルを動かす音の、
+     スロットの量・音量・ホイールの変更も同じ。
      変更の 5 ms 前から 150 ms 後までの出力を 1〜8 kHz に帯域制限（2 次バターワースの帯域通過を前後に掛ける）し、
      最大が -60 dBFS 以下であること。変更の時点の入力の値で過渡の大きさが変わるので、ノートの開始を 2 通りずらす。
   2. サステインを変えたとき、補正が終わった後（変更の 100 ms 後から）の出力が、最初から新しい値で描いた出力と
@@ -18,6 +21,8 @@
      サンプルまで一致すること: フィルターエンベロープがサステインで止まっているとき、ベロシティがカットオフを動かしているとき、
      音量・サステイン・カットオフを変えた次のブロックから、プリセットを切り替えるフェードの途中、別のブロック長での呼び直し。
      （ボイスごとのフィルターの係数はノートの開始から 64 サンプルごとに計算し直すので、ノートの開始をブロックの頭からずらす。）
+  4. ノイズのレベル・直接出力・エンベロープのサステインを急に変えたとき、同じノイズを変えずに描いた出力との比（ゲイン）が
+     1 サンプルで動く量が、変化の全体の 2% 以下であること（ノイズは帯域では判定できない）。
 """
 import array
 import math
@@ -39,8 +44,21 @@ BASE = {"waveType": 0, "waveType2": 0, "waveType3": 0, "osc2Enable": 0, "osc3Ena
         "attack": 0.005, "decay": 0.05, "sustain": 1.0, "release": 0.5, "filterCutoff": 20000.0, "filterResonance": 0.707,
         "fm_enable": 0, "noise_enable": 0, "volume": 0.7, "pitchEnvAmount": 0.0, "filter_env_amount": 0.0}
 FENV = {"filterCutoff": 2000.0, "filter_env_amount": 0.5, "filter_env_sustain": 0.6, "filter_env_decay": 0.2}
+FM = {"sustain": 0.0, "decay": 0.001, "attack": 0.001, "fm_enable": 1, "fm_algorithm": 0, "fm_output_level": 0.5, "fm_feedback": 0.0,
+      "fm_op1_level": 0.7, "fm_op1_sustain": 1.0, "fm_op1_attack": 0.005, "fm_op1_decay": 0.01, "fm_op2_level": 0.0, "fm_op2_ratio": 1.0,
+      "fm_op2_sustain": 1.0, "fm_op2_attack": 0.005, "fm_op2_decay": 0.01}
+# One operator that feeds itself.
+LOOP = dict(FM, fm_algorithm=3, fm_op1_level=0.0, fm_op4_level=0.7, fm_op4_ratio=1.0, fm_op4_sustain=1.0, fm_op4_attack=0.005, fm_op4_decay=0.01)
+NOISE = {"sustain": 0.0, "decay": 0.001, "attack": 0.001, "noise_enable": 1, "noise_type": 0, "noise_level": 0.8, "noise_filter_send": 0.0,
+         "noise_direct_out": 1.0, "noise_eg_attack": 0.005, "noise_eg_decay": 0.01, "noise_eg_sustain": 1.0}
 SECS = 0.7
 CHANGE = (int(0.3 * SR) // BLOCK) * BLOCK
+WHEEL = "the mod wheel to 127"   # in place of the parameter changes
+
+
+def slot(source, dest, amount, **more):
+    """A Mod Matrix slot. Sources: 2 velocity, 4 mod wheel; destinations: 1 cutoff, 2 resonance, 4 volume, 5 the level of operator 1."""
+    return dict(more, mod_slot0_enable=1, mod_slot0_source=source, mod_slot0_dest=dest, mod_slot0_amount=amount, mod_slot0_curve=0)
 
 
 def write_preset(path, overrides):
@@ -63,8 +81,11 @@ def render(r, work, overrides, events, offset, note_off, extra=()):
     cmd = [r, preset, os.devnull, "--secs", str(SECS), "--sr", str(SR), "--block", str(BLOCK), "--raw-f32", raw]
     for k in CHORD:
         cmd += ["--midi2", "@%d" % on, "1", "noteon", str(k), "100", "--midi2", "@%d" % note_off, "1", "noteoff", str(k), "0"]
-    for pid, value in events:
-        cmd += ["--event", "%.9f" % ((CHANGE + 0.5) / total), pid, str(value)]
+    if events is WHEEL:
+        cmd += ["--midi2", "@%d" % CHANGE, "1", "cc", "1", "127"]
+    else:
+        for pid, value in events:
+            cmd += ["--event", "%.9f" % ((CHANGE + 0.5) / total), pid, str(value)]
     cmd += extra
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
@@ -119,7 +140,19 @@ def main():
                  ("unison 1 -> 4", {}, [("unisonVoices", 4)], held),
                  ("volume 0.7 -> 0", {}, [("volume", 0.0)], held),
                  ("filter envelope on: cutoff 2000 -> 500", FENV, [("filterCutoff", 500.0)], held),
-                 ("filter envelope amount 0.5 -> 0", FENV, [("filter_env_amount", 0.0)], held))
+                 ("filter envelope amount 0.5 -> 0", FENV, [("filter_env_amount", 0.0)], held),
+                 ("FM output level 0.5 -> 0", FM, [("fm_output_level", 0.0)], held),
+                 ("FM operator 1: level 0.7 -> 0", FM, [("fm_op1_level", 0.0)], held),
+                 ("FM operator 1: sustain 1 -> 0.2", FM, [("fm_op1_sustain", 0.2)], held),
+                 ("FM operator 2, the modulator: level 0 -> 0.1", FM, [("fm_op2_level", 0.1)], held),
+                 ("FM feedback 0 -> 0.1", LOOP, [("fm_feedback", 0.1)], held),
+                 ("velocity on the cutoff: amount 0.5 -> -0.5", slot(2, 1, 0.5, filterCutoff=2000.0), [("mod_slot0_amount", -0.5)], held),
+                 ("velocity on the resonance: amount 0.5 -> -0.5", slot(2, 2, 0.5, filterCutoff=2000.0), [("mod_slot0_amount", -0.5)], held),
+                 ("velocity on the volume: volume 0.7 -> 0", slot(2, 4, -0.3), [("volume", 0.0)], held),
+                 ("mod wheel 0 -> 127 on the cutoff", slot(4, 1, 0.5, filterCutoff=2000.0), WHEEL, held),
+                 ("mod wheel 0 -> 127 on the resonance", slot(4, 2, 0.5, filterCutoff=2000.0), WHEEL, held),
+                 ("mod wheel 0 -> 127 on the volume", slot(4, 4, -0.8), WHEEL, held),
+                 ("mod wheel 0 -> 127 on the level of operator 1", slot(4, 5, 0.4, **dict(FM, fm_op1_level=0.4)), WHEEL, held))
         a, b = CHANGE - int(0.1 * SR), CHANGE + int(0.25 * SR)
         w0, w1 = int(0.095 * SR), int(0.095 * SR) + int(0.155 * SR)
         for name, base, events, note_off in cases:
@@ -162,6 +195,20 @@ def main():
             ok = c0 == 0 and c1 == 0 and len(x0) == len(x1) == int(SECS * SR) and max(abs(v) for v in x0[at:held]) > 1e-3
             diff = max(abs(p - q) for p, q in zip(x0, x1)) if ok else float("inf")
             check(ok and diff == 0.0, "%s: largest difference %.2g" % (name, diff))
+
+        print("== 4. a noise setting changed while a note sounds (largest step of the gain within one sample, limit 2 % of the change)")
+        seed = ["--noise-seed", "1"]
+        full, c0 = render(r, work, NOISE, [], 0.0, held, seed)
+        for name, pid, value in (("level 0.8 -> 0.1", "noise_level", 0.1), ("direct output 1 -> 0", "noise_direct_out", 0.0),
+                                 ("sustain 1 -> 0.2", "noise_eg_sustain", 0.2)):
+            x, c1 = render(r, work, NOISE, [(pid, value)], 0.0, held, seed)
+            ok = c0 == 0 and c1 == 0 and len(x) == len(full) == int(SECS * SR)
+            part = range(CHANGE - 64, CHANGE + int(0.1 * SR))
+            large = 0.02 * max(abs(full[i]) for i in part) if ok else 0.0
+            gain = [(i, x[i] / full[i]) for i in part if abs(full[i]) > large] if ok else []
+            whole = abs(gain[0][1] - gain[-1][1]) if gain else 0.0
+            step = max(abs(q[1] - p[1]) / (q[0] - p[0]) for p, q in zip(gain, gain[1:])) / whole if whole > 0.1 else float("inf")
+            check(step <= 0.02, "noise %s: the largest step is %.3f of the change" % (name, step))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)

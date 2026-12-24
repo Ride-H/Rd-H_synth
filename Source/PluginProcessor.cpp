@@ -1318,12 +1318,18 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             v->applyNoteMatrix (voiceFilterPath);
         else
             v->noteMatrixOff();
+        v->applyFmAndNoiseSettings();
         if (voiceFilterPath)   // before the two below: an LFO that stops leaves the voice to the envelope
             v->filterEnvBlock (egStarts);
         if (lfoFilterBlock)   // before the move below (it re-anchors from what this does)
             v->lfoFilterBlock();
+        // A knob, or without an LFO (whose voices join a change in
+        // lfoFilterBlock) a matrix source or slot.
+        const bool targetMove = ! lfoFilterBlock && v->isFilterTargetMoved();
         if (voiceFilterMove)
-            v->beginVoiceFilterMove (cutoffParamChanged || enteringVoicePath, egStarts);
+            v->beginVoiceFilterMove (cutoffParamChanged || enteringVoicePath || targetMove, egStarts);
+        else if (targetMove)
+            v->joinFilterTarget();
     }
     modWasActive = modActive;
     lfoCtxWasActive = lfoCtx.active;
@@ -1341,11 +1347,10 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
         }
     }
 
-    // Volume: a change while anything sounds (judged before this block's MIDI)
-    // and no slot on Master Volume moves by the glide; otherwise as before.
-    const bool volumeModulated = slotActive && modMatrix.touchesVolume();
-    const bool volumeGlideStarts = ! switchedAtZero && ! volumeGlide.active && ! volumeModulated
-                                && prevP != nullptr && ! juce::exactlyEqual (prevP->volume, P.volume)
+    // Volume: a change while anything sounds (judged before this block's MIDI),
+    // of the knob or of the matrix, moves by the glide; otherwise as before.
+    const bool volumeGlideStarts = ! switchedAtZero && ! volumeGlide.active
+                                && prevP != nullptr && ! juce::exactlyEqual (volumeSmoothed.getTargetValue(), volumeEff)
                                 && anythingSounds();
 
    #if RDH_TEST_HOOKS
@@ -1380,13 +1385,6 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     // Smoothed gain ramp instead of an instantaneous applyGain.
     if (switchedAtZero)
         volumeGlide.stop();
-    if (volumeGlide.active && volumeModulated)
-    {
-        // A Master Volume slot came alive during a glide: the linear ramp
-        // goes on from the glide's current gain.
-        volumeSmoothed.setCurrentAndTargetValue ((float) volumeGlide.s2);
-        volumeGlide.active = false;
-    }
     if (volumeGlideStarts || volumeGlide.active)
     {
         volumeGlide.moveTo ((double) volumeSmoothed.getCurrentValue(), (double) volumeEff);

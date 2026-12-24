@@ -23,6 +23,7 @@
 #include "Envelope.h"
 #include "Dx7Algorithms.h"
 #include "RateLevelEG.h"
+#include "GlidedValues.h"
 #include <array>
 #include <cmath>
 #include <limits>
@@ -74,9 +75,8 @@ public:
     void setADSR (const juce::ADSR::Parameters& ap) { adsr.setParameters (ap); }
 
     // Level/keyScale → precomputed hot gain (bit-exact = level * keyScaleFactor).
-    // Called from FMEngine::setOperatorParams so per-block level automation is
-    // preserved (levelKey re-synced whenever level changes).
-    void setLevel (float level) noexcept { levelVal = level; levelKey = levelVal * keyScaleFactor; }
+    void  setLevel (float level) noexcept { levelVal = level; levelKey = levelVal * keyScaleFactor; }
+    float getLevel() const noexcept       { return levelVal; }
 
     void noteOnHot (float vel, double phaseIncrement, float keyScaleFac, float level) noexcept
     {
@@ -238,8 +238,9 @@ public:
         // times are unchanged: Envelope::setSampleRate (as juce::ADSR's) does not recompute
         // its rates, setParameters does.
         for (auto& c : opCold)
-            c.lastA = c.lastD = c.lastS = c.lastR = -1.0f;
+            c.lastA = c.lastD = c.lastR = -1.0f;
         fadeStep = 1.0f / (RateLevelEG::kGlideSeconds * (float) baseSR);
+        settings.setTiming (kSettingGlideSeconds, baseSR, 1.0e-5);
         settleSwitch();
     }
 
@@ -274,6 +275,7 @@ public:
         // note, so a pending set switch is settled here: the note always
         // starts in the new set.
         settleSwitch();
+        applySettings (false);
         const double osRate = baseSampleRate * osRatio;
         // Per-note hot values are computed here from the cold params,
         // using the same formulas as before → bit-exact.
@@ -330,29 +332,41 @@ public:
 
     bool  isEnabled()           const { return enabled; }
     void  setEnabled (bool e)         { enabled = e; }
-    void  setOutputLevel (float l)    { outputLevel = l; }
-    void  setFeedback (float f)       { feedbackAmount = juce::jlimit (0.0f, 1.0f, f); }
+    // The levels, the feedback amounts and the original set's sustains take
+    // effect in applySettings().
+    void  setOutputLevel (float l)    { settings.want (OutputLevel, l); }
+    void  setFeedback (float f)       { settings.want (Feedback, juce::jlimit (0.0f, 1.0f, f)); }
 
     void setOperatorParams (int idx, const OperatorParams& p)
     {
         if (idx < 0 || idx >= MAX_OPERATORS) return;
         OperatorCold& c = opCold[(size_t) idx];
         c.params = p;
-        ops[(size_t) idx].setLevel (p.level);   // per-block level automation → hot levelKey
+        settings.want (Level + idx, p.level);
+        settings.want (Sustain + idx, p.sustain);
 
-        // Change-detection guard: only re-push ADSR when its fields change.
+        // Change-detection guard: only re-push ADSR when its times change.
         if (! juce::exactlyEqual (p.attack,  c.lastA) || ! juce::exactlyEqual (p.decay,   c.lastD)
-         || ! juce::exactlyEqual (p.sustain, c.lastS) || ! juce::exactlyEqual (p.release, c.lastR))
+         || ! juce::exactlyEqual (p.release, c.lastR))
         {
             juce::ADSR::Parameters ap;
             ap.attack  = juce::jmax (0.001f, p.attack);
             ap.decay   = juce::jmax (0.001f, p.decay);
-            ap.sustain = p.sustain;
+            ap.sustain = setting (Sustain + idx);
             ap.release = juce::jmax (0.001f, p.release);
             ops[(size_t) idx].setADSR (ap);
-            c.lastA = p.attack; c.lastD = p.decay; c.lastS = p.sustain; c.lastR = p.release;
+            c.lastA = p.attack; c.lastD = p.decay; c.lastR = p.release;
         }
     }
+
+    // Every block, after the setters: while a note sounds (`glide`) what changed
+    // is moved to, one step() per sample, else it is set at once.
+    void applySettings (bool glide) noexcept
+    {
+        settings.apply (glide && enabled, [this] (int k) { return setting (k); }, [this] (int k, float v) { use (k, v); });
+    }
+    bool isMoving() const noexcept { return settings.isMoving(); }
+    void step() noexcept           { settings.step ([this] (int k, float v) { use (k, v); }); }
 
     // One operator's level only (a voice's own Mod Matrix result, block-rate):
     // as the level of setOperatorParams, also used by the next noteOn.
@@ -360,7 +374,7 @@ public:
     {
         if (idx < 0 || idx >= MAX_OPERATORS) return;
         opCold[(size_t) idx].params.level = level;
-        ops[(size_t) idx].setLevel (level);
+        settings.want (Level + idx, level);
     }
 
     // DX7 set only (block-rate): completes the operator's four-time /
@@ -393,7 +407,7 @@ public:
     void setOperatorFeedback (int idx, float amount) noexcept
     {
         if (idx < 0 || idx >= MAX_OPERATORS) return;
-        selfFb[(size_t) idx] = std::isfinite (amount) ? juce::jlimit (0.0f, 1.0f, amount) : 0.0f;
+        settings.want (OwnFeedback + idx, std::isfinite (amount) ? juce::jlimit (0.0f, 1.0f, amount) : 0.0f);
     }
 
     // Block-rate pitch & per-OP ratio modulation.
@@ -485,6 +499,33 @@ public:
    #endif
 
 private:
+    enum Setting { OutputLevel, Feedback, Level, OwnFeedback = Level + MAX_OPERATORS, Sustain = OwnFeedback + MAX_OPERATORS,
+                   numSettings = Sustain + MAX_OPERATORS };
+
+    float setting (int k) const noexcept
+    {
+        if (k == OutputLevel) return outputLevel;
+        if (k == Feedback)    return feedbackAmount;
+        if (k < OwnFeedback)  return ops[(size_t) (k - Level)].getLevel();
+        if (k < Sustain)      return selfFb[(size_t) (k - OwnFeedback)];
+        return ops[(size_t) (k - Sustain)].envelope().getParameters().sustain;
+    }
+
+    void use (int k, float v) noexcept
+    {
+        if (k == OutputLevel)     outputLevel = v;
+        else if (k == Feedback)   feedbackAmount = v;
+        else if (k < OwnFeedback) ops[(size_t) (k - Level)].setLevel (v);
+        else if (k < Sustain)     selfFb[(size_t) (k - OwnFeedback)] = v;
+        else
+        {
+            auto& op = ops[(size_t) (k - Sustain)];
+            auto  ap = op.envelope().getParameters();
+            ap.sustain = v;
+            op.setADSR (ap);
+        }
+    }
+
     void buildTopology (int id) noexcept
     {
         clearTopology();
@@ -766,7 +807,7 @@ private:
     struct OperatorCold
     {
         OperatorParams params;
-        float lastA = -1.0f, lastD = -1.0f, lastS = -1.0f, lastR = -1.0f; // ADSR change-guard cache
+        float lastA = -1.0f, lastD = -1.0f, lastR = -1.0f; // ADSR change-guard cache
         double baseInc = 0.0; // noteOn increment, modulation base (cold — hot layout unchanged)
         double inc     = 0.0; // the increment in use, with the whole cycles that the operator leaves out
     };
@@ -807,6 +848,8 @@ private:
     // in use; the envelopes and the ADSRs stay prepared at the natural one.
     int naturalOsRatio = 4;
     int envSteps       = 1;   // envelope samples per processed sample (natural / current)
+
+    GlidedValues<numSettings> settings { [this] (int k) { return setting (k); } };   // the values in use are above
 
     static std::array<RateLevelEG::Params, MAX_OPERATORS> makeUnsetParams() noexcept
     {

@@ -10,6 +10,7 @@
 #pragma once
 #include <JuceHeader.h>
 #include "Envelope.h"
+#include "GlidedValues.h"
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -65,6 +66,7 @@ public:
     void prepare (double sr)
     {
         sampleRate = sr;
+        settings.setTiming (kSettingGlideSeconds, sr, 1.0e-5);
         adsr.setSampleRate (sr);
         applyADSRParams();
         computeColorCoeffs (sr);   // SR-compensate Pink/Brown coefficients
@@ -72,6 +74,7 @@ public:
 
     void noteOn (float vel)
     {
+        applySettings (false);
         velocity = vel;
         adsr.noteOn();
     }
@@ -103,22 +106,51 @@ public:
     //--- parameter setters ---------------------------------------------------
     void setEnabled     (bool  e) { enabled = e; }
     void setType        (int   t) { noiseType = juce::jlimit (0, 2, t); } // 0=White,1=Pink,2=Brown
-    void setLevel       (float l) { level   = juce::jlimit (0.0f, 1.0f, l); }
-    void setFilterSend  (float s) { filterSend = juce::jlimit (0.0f, 1.0f, s); }
-    void setDirectOut   (float d) { directOut  = juce::jlimit (0.0f, 1.0f, d); }
+    // The level, the two routing amounts and the sustain take effect in
+    // applySettings().
+    void setLevel       (float l) { settings.want (Level,      juce::jlimit (0.0f, 1.0f, l)); }
+    void setFilterSend  (float s) { settings.want (FilterSend, juce::jlimit (0.0f, 1.0f, s)); }
+    void setDirectOut   (float d) { settings.want (DirectOut,  juce::jlimit (0.0f, 1.0f, d)); }
 
     void setEGParams (float a, float d, float s, float r)
     {
-        egAttack  = a;  egDecay  = d;
-        egSustain = s;  egRelease = r;
+        egAttack  = a;  egDecay  = d;  egRelease = r;
+        settings.want (Sustain, s);
         applyADSRParams();
     }
+
+    // Every block, after the setters: while a note sounds (`glide`) what changed
+    // is moved to, one step() per sample, else it is set at once.
+    void applySettings (bool glide) noexcept
+    {
+        settings.apply (glide && enabled, [this] (int k) { return setting (k); }, [this] (int k, float v) { use (k, v); });
+    }
+    bool isMoving() const noexcept { return settings.isMoving(); }
+    void step() noexcept           { settings.step ([this] (int k, float v) { use (k, v); }); }
 
     //--- routing info (read by voice renderer) --------------------------------
     float getFilterSend() const { return filterSend; }
     float getDirectOut()  const { return directOut;  }
 
 private:
+    enum Setting { Level, FilterSend, DirectOut, Sustain, numSettings };
+
+    float setting (int k) const noexcept
+    {
+        return k == Level ? level : k == FilterSend ? filterSend : k == DirectOut ? directOut : egSustain;
+    }
+
+    void use (int k, float v) noexcept
+    {
+        if (k == Sustain)
+        {
+            egSustain = v;
+            applyADSRParams();
+            return;
+        }
+        (k == Level ? level : k == FilterSend ? filterSend : directOut) = v;
+    }
+
     // HC-2: only static is the instance counter (read-only after init).
     inline static std::atomic<uint64_t> g_instanceCounter { 0 };
 
@@ -220,6 +252,8 @@ private:
     float brownState = 0.0f;
     float brownLeak  = 0.02f;
     float brownGain  = 3.5f;
+
+    GlidedValues<numSettings> settings { [this] (int k) { return setting (k); } };   // the values in use are above
 };
 
 } // namespace rdh::synth

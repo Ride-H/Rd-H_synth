@@ -21,6 +21,9 @@
 //         A strong-feedback point is printed only.
 //   (sr)  prepare(44100) -> params -> prepare(48000) -> same params -> note
 //         equals a fresh prepare(48000) in float32 (original set, ADSR).
+//   (set) a setting that changes while a note sounds moves without a step and
+//         lands on its value; at once while nothing sounds, and after a new
+//         sample rate during a move (GlidedValues).
 
 #include <JuceHeader.h>
 #include "be/dsp/FMEngine.h"
@@ -284,6 +287,52 @@ namespace
         check (firstDiff < 0, "(sr) 44.1k -> 48k re-prepare equals a fresh 48k engine"
                               + (firstDiff >= 0 ? " (first difference at " + juce::String (firstDiff) + ")" : juce::String()));
     }
+
+    //==========================================================================
+    void testSettings()
+    {
+        std::array<float, 2> inUse { 0.5f, 1.0f };
+        const auto get  = [&] (int k) { return inUse[(size_t) k]; };
+        const auto set  = [&] (int k, float v) { inUse[(size_t) k] = v; };
+        constexpr bool glide = true, atOnce = false;
+        rdh::synth::GlidedValues<2> g (get);
+        g.setTiming (0.004, 44100.0, 1.0e-5);
+        g.want (0, 0.5f);
+        g.apply (glide, get, set);
+        check (! g.isMoving(), "(set) the same value again moves nothing");
+
+        g.want (0, 0.2f);
+        g.apply (glide, get, set);
+        float last = inUse[0], largest = 0.0f;
+        int   steps = 0;
+        bool  falls = juce::exactlyEqual (last, 0.5f);
+        for (; g.isMoving() && steps < 44100; ++steps)
+        {
+            g.step (set);
+            falls   = falls && inUse[0] <= last;
+            largest = std::max (largest, last - inUse[0]);
+            last    = inUse[0];
+        }
+        check (falls && largest < 0.002f && steps > 1000 && steps <= 3528 && juce::exactlyEqual (inUse[0], 0.2f) && juce::exactlyEqual (inUse[1], 1.0f),
+               "(set) 0.5 -> 0.2 falls without a step and lands on 0.2 (" + juce::String (steps) + " samples, largest step " + juce::String (largest, 5) + ")");
+
+        g.want (1, 0.3f);
+        g.apply (atOnce, get, set);
+        check (! g.isMoving() && juce::exactlyEqual (inUse[1], 0.3f), "(set) set at once while nothing sounds");
+
+        g.want (0, 0.9f);
+        g.apply (glide, get, set);
+        for (int i = 0; i < 100; ++i) g.step (set);
+        g.setTiming (0.004, 48000.0, 1.0e-5);
+        g.want (0, 0.9f);
+        g.apply (atOnce, get, set);
+        check (juce::exactlyEqual (inUse[0], 0.9f), "(set) a new sample rate during a move does not leave the value half way");
+
+        g.want (0, 0.4f);
+        g.want (0, std::numeric_limits<float>::quiet_NaN());
+        g.apply (atOnce, get, set);
+        check (juce::exactlyEqual (inUse[0], 0.4f), "(set) a value that is not a number is not taken");
+    }
 }
 
 int main()
@@ -330,6 +379,7 @@ int main()
     testTransient (hot, false);
 
     testSampleRateChange();
+    testSettings();
 
     std::printf ("%s %d/%d\n", failures == 0 ? "PASS" : "FAILED", checks - failures, checks);
     return failures == 0 ? 0 : 1;
