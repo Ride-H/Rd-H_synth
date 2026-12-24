@@ -80,6 +80,23 @@ struct LfoSvf
         ic2 = (float) ((-P * s1 + a2 * s2) / det);
     }
 
+    // The next two outputs without input (process (c, 0) twice, in double).
+    void ringing (const Coeffs& c, double& y0, double& y1) const noexcept
+    {
+        const double a1 = 1.0 / (1.0 + c.g * (c.g + c.k));
+        const double a2 = c.g * a1;
+        const double a3 = c.g * a2;
+        double i1 = ic1, i2 = ic2;
+        for (double* y : { &y0, &y1 })
+        {
+            const double v1 = a1 * i1 - a2 * i2;
+            const double v2 = i2 + a2 * i1 - a3 * i2;
+            i1 = 2.0 * v1 - i1;
+            i2 = 2.0 * v2 - i2;
+            *y = v2;
+        }
+    }
+
     float ic1 = 0.0f, ic2 = 0.0f;
 };
 

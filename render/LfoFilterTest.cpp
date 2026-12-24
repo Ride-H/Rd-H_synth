@@ -1,6 +1,7 @@
-// Unit test for rdh::synth::LfoSvf (the low-pass of the LFO path). Built as the
-// CMake target RdhLfoFilterTest; exits 1 on any failure. Random inputs use
-// fixed seeds, so every run gives the same result.
+// Unit test for rdh::synth::LfoSvf (the low-pass of the LFO path) and
+// rdh::synth::FilterTails (what notes taken over, or just ended, leave ringing).
+// Built as the CMake target RdhLfoFilterTest; exits 1 on any failure. Random
+// inputs use fixed seeds, so every run gives the same result.
 //
 // 1. With fixed values the float filter follows a double-precision filter of
 //    the same form, and above 1 kHz also juce::IIRFilter with makeLowPass.
@@ -12,13 +13,22 @@
 // 5. Without input the state never grows, whatever the sequence of values: in
 //    the voice's pattern (a value every 16 samples, the average of two
 //    neighbours' g and k at the 8th sample in between) and in random order.
+// 6. What the filter still gives without input: its next two outputs, and with
+//    the biquad's coefficients all the others.
+// 7. Tails: each one is that ringing until it is below -140 dBFS, in blocks of
+//    any length; the same filter's ring as one; without room the quietest is
+//    given up; what does not decay or is not finite is not taken.
 #include <JuceHeader.h>
+#include "FilterTails.h"
 #include "LfoFilter.h"
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <limits>
 #include <random>
 #include <vector>
 
+using rdh::synth::FilterTails;
 using rdh::synth::LfoSvf;
 
 static int checks = 0, failures = 0;
@@ -40,6 +50,34 @@ struct SvfD   // the same form in double precision
         return v2;
     }
 };
+
+struct Ring   // a filter without input: y[n] = -a1 y[n-1] - a2 y[n-2]
+{
+    double a1 = 0.0, a2 = 0.0, y0 = 0.0, y1 = 0.0;
+    double next()
+    {
+        const double y = y0, y2 = -a1 * y1 - a2 * y0;
+        y0 = y1;
+        y1 = y2;
+        return y;
+    }
+};
+
+// The tails' output over n samples, drawn in blocks of random length on two channels.
+template <typename Uni>
+std::vector<float> draw (FilterTails& tails, int n, Uni&& uni, bool& sameOnBoth)
+{
+    juce::AudioBuffer<float> buffer (2, n);
+    buffer.clear();
+    for (int at = 0; at < n;)
+    {
+        const int num = juce::jmin (n - at, 1 + (int) uni (0.0, 700.0));
+        tails.render (buffer, at, num);
+        at += num;
+    }
+    sameOnBoth = std::equal (buffer.getReadPointer (0), buffer.getReadPointer (0) + n, buffer.getReadPointer (1));
+    return { buffer.getReadPointer (0), buffer.getReadPointer (0) + n };
+}
 
 void makeLowPassD (double sr, double f, double q, double c[5])   // JUCE's formula, in double
 {
@@ -195,6 +233,167 @@ int main()
         }
         CHECK (worst <= 1.0 + 1.0e-6, "zero input: the state grew to %.9g of its start (limit 1 + 1e-6)", worst);
         std::printf ("5. zero input: largest state norm %.9g of the start\n", worst);
+    }
+
+    auto anyFilter = [&] (double sr) { return LfoSvf::fromFQ (std::exp (uni (std::log (20.0), std::log (0.49 * sr))), std::exp (uni (std::log (0.1), std::log (10.0))), sr); };
+
+    // ---- 6. what the filter still gives without input ------------------------------
+    {
+        double worst = 0.0, worstLater = 0.0;
+        for (const double sr : rates)
+            for (int t = 0; t < 200; ++t)
+            {
+                const auto c = anyFilter (sr);
+                LfoSvf s;
+                for (int i = 0; i < 300; ++i)
+                    s.process (c, (float) uni (-1.0, 1.0));
+                SvfD d;
+                d.ic1 = s.ic1;
+                d.ic2 = s.ic2;
+                double b[5];
+                LfoSvf::biquad (c, b);
+                Ring r { b[3], b[4] };
+                s.ringing (c, r.y0, r.y1);
+                const double size = std::hypot (d.ic1, d.ic2);
+                for (int i = 0; i < 4000; ++i)
+                {
+                    const double err = std::abs (r.next() - d.process (c.g, c.k, 0.0)) / size;
+                    (i < 2 ? worst : worstLater) = std::max (i < 2 ? worst : worstLater, err);
+                }
+            }
+        CHECK (worst <= 1.0e-12 && worstLater <= 1.0e-6, "ringing: %.3g of the state off in the first two samples (limit 1e-12), %.3g later (limit 1e-6)", worst, worstLater);
+        std::printf ("6. ringing: %.3g of the state off in the first two samples, %.3g later\n", worst, worstLater);
+    }
+
+    // ---- 7. tails -------------------------------------------------------------------
+    {
+        const auto ring = [&] (double f, double q, double y0, double y1)
+        {
+            double b[5];
+            LfoSvf::biquad (LfoSvf::fromFQ (f, q, 48000.0), b);
+            return Ring { b[3], b[4], y0, y1 };
+        };
+        const auto add = [] (FilterTails& t, const Ring& r) { t.add (r.a1, r.a2, r.y0, r.y1); };
+        // The largest difference from the sum of the rings.
+        const auto off = [&] (FilterTails& t, std::vector<Ring> rings, int n)
+        {
+            bool same = false;
+            const auto y = draw (t, n, uni, same);
+            CHECK (same, "tails: the two channels differ");
+            double worst = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                double sum = 0.0;
+                for (auto& r : rings) sum += r.next();
+                worst = std::max (worst, std::abs (y[(size_t) i] - sum));
+            }
+            return worst;
+        };
+
+        // One tail: the filter's ringing to its end, then nothing.
+        double worst = 0.0;
+        for (const double sr : rates)
+            for (int t = 0; t < 60; ++t)
+            {
+                const auto c = anyFilter (sr);
+                LfoSvf s;
+                for (int i = 0; i < 300; ++i)
+                    s.process (c, (float) uni (-1.0, 1.0));
+                double b[5];
+                LfoSvf::biquad (c, b);
+                Ring r { b[3], b[4] };
+                s.ringing (c, r.y0, r.y1);
+                FilterTails tails;
+                add (tails, r);
+                worst = std::max (worst, off (tails, { r }, 60000));
+            }
+        CHECK (worst <= 1.0e-6, "one tail: %.3g off the filter's ringing (limit 1e-6)", worst);
+
+        // Both poles in one place (Q 0.5): the ringing is the slowest to go down, and is drawn to -140 dBFS too.
+        double slow = 0.0;
+        for (const double sr : rates)
+            for (int t = 0; t < 60; ++t)
+            {
+                double b[5];
+                const double f = std::exp (uni (std::log (20.0), std::log (0.2 * sr))), size = uni (0.1, 0.5);
+                LfoSvf::biquad (LfoSvf::fromFQ (f, 0.5, sr), b);
+                const Ring r { b[3], b[4], size, size * (-0.5 * b[3] + std::min (0.5, 2.0 * pi * f / sr)) };
+                FilterTails tails;
+                add (tails, r);
+                slow = std::max (slow, off (tails, { r }, 60000));
+            }
+        CHECK (slow <= 2.0e-7, "one tail, Q 0.5: %.3g off the filter's ringing (limit 2e-7)", slow);
+        {
+            FilterTails tails;
+            add (tails, ring (1000.0, 1.0, 0.5, 0.4));
+            bool same = false;
+            const auto y = draw (tails, 48000, uni, same);
+            const auto last = std::find_if (y.rbegin(), y.rend(), [] (float v) { return ! juce::exactlyEqual (v, 0.0f); });
+            CHECK (y.rend() - last < 1000, "one tail: still drawn after %d samples", (int) (y.rend() - last));
+            CHECK (tails.empty(), "one tail: it has rung out and still takes a place");
+        }
+
+        // The same filter's tails ring as one and take one place: 100 of them and 63 others all fit.
+        {
+            FilterTails tails;
+            std::vector<Ring> all;
+            for (int i = 0; i < 163; ++i)
+            {
+                all.push_back (i < 100 ? ring (300.0, 2.0, uni (-0.1, 0.1), uni (-0.1, 0.1)) : ring (200.0 + 40.0 * i, 1.0, uni (0.05, 0.1), uni (0.05, 0.1)));
+                add (tails, all.back());
+            }
+            const double e = off (tails, all, 20000);
+            CHECK (e <= 1.0e-4, "100 tails of one filter and 63 others: %.3g off their sum (limit 1e-4)", e);
+        }
+
+        // Filters that share one coefficient only are two.
+        {
+            FilterTails tails;
+            const std::vector<Ring> two { { -1.9, 0.91, 0.5, 0.4 }, { -1.9, 0.95, 0.5, 0.4 } };
+            for (const auto& r : two)
+                add (tails, r);
+            const double e = off (tails, two, 20000);
+            CHECK (e <= 1.0e-6, "two tails with one coefficient in common: %.3g off their sum (limit 1e-6)", e);
+        }
+
+        // Without room the quietest goes: one of those there, or the new one.
+        for (const bool quietIsNew : { false, true })
+        {
+            FilterTails tails;
+            std::vector<Ring> loud;
+            const auto quiet = ring (150.0, 1.0, 0.001, 0.001);
+            if (! quietIsNew)
+                add (tails, quiet);
+            for (int i = 0; i < FilterTails::kMaxTails; ++i)
+            {
+                loud.push_back (ring (400.0 + 50.0 * i, 1.0, uni (0.05, 0.1), uni (0.05, 0.1)));
+                add (tails, loud.back());
+            }
+            if (quietIsNew)
+                add (tails, quiet);
+            const double e = off (tails, loud, 20000);
+            CHECK (e <= 1.0e-4, "no room, the quietest %s: %.3g off the others' sum (limit 1e-4)", quietIsNew ? "the new one" : "an old one", e);
+        }
+
+        // Nothing is taken that does not decay, is not finite or is silent; clear() drops all.
+        {
+            FilterTails tails;
+            const double nan = std::numeric_limits<double>::quiet_NaN(), inf = std::numeric_limits<double>::infinity();
+            tails.add (0.0, 1.0, 0.5, 0.5);
+            tails.add (-2.1, 1.05, 0.5, 0.5);
+            tails.add (-1.8, 0.9, nan, 0.5);
+            tails.add (-1.8, 0.9, 0.5, inf);
+            tails.add (nan, 0.9, 0.5, 0.5);
+            tails.add (-1.8, 0.9, 1.0e-9, 1.0e-9);
+            const double none = off (tails, {}, 2000);
+            CHECK (tails.empty() && juce::exactlyEqual (none, 0.0), "nothing to take, but %.3g is drawn", none);
+            add (tails, ring (300.0, 2.0, 0.5, 0.5));
+            CHECK (! tails.empty(), "a tail to draw, but there is none");
+            tails.clear();
+            const double e = off (tails, {}, 2000);
+            CHECK (juce::exactlyEqual (e, 0.0), "nothing to draw, but %.3g is drawn", e);
+        }
+        std::printf ("7. tails: one is at most %.3g off the filter's ringing\n", worst);
     }
 
     std::printf ("%d checks, %d failures\n", checks, failures);

@@ -19,6 +19,9 @@ MPE(MIDI Polyphonic Expression)を検証する。
      Note Slide → カットオフ。プリセットを読んでも MPE の設定は変わらない
   8. 範囲外の内蔵プリセット番号はエラーで止まる
   9. MPE の処理で、オーディオ処理の中のメモリ確保が増えない
+ 10. Note Pressure → 音量 で無音まで下げた音（弾いている途中で奪われる音と、離して終わった音）のフィルターの響きが、
+     同じボイスで弾いた次の音の音量で聞こえてこない（その音を弾かない同じ演奏との差が -60 dBFS 以下。以前のビルドは
+     -27〜-13 dBFS）
 """
 import array
 import math
@@ -208,6 +211,23 @@ def main():
     _, out, code = run(r, sine, ["--secs", "1.0", "--count-alloc"] + msgs, raw=False)
     m = re.findall(r"ALLOC process_block=(\d+)", out)
     check(code == 0 and m and m[-1] == "0", "allocations in processBlock: %s" % (m[-1] if m else "?"))
+
+    print("== 10. what still rings of a note silenced by its pressure is not heard in the next note of its voice")
+    low = os.path.join(work, "low.rdhs")
+    at, n = 8000, 11025
+    slot = {"mod_slot0_enable": 1, "mod_slot0_source": 5, "mod_slot0_dest": 4, "mod_slot0_curve": 0, "mod_slot0_amount": 1.0}
+    for cutoff, q, key in ((100, 8.0, 36), (200, 5.0, 48)):
+        write_preset(low, base, dict(slot, waveType=0, noise_enable=0, fm_enable=0, osc2Enable=0, osc3Enable=0, unisonVoices=1, attack=0.005, decay=0.05,
+                                     sustain=1.0, release=0.003, volume=0.7, filterCutoff=cutoff, filterResonance=q, filter_env_amount=0.0, pitchEnvAmount=0.0))
+        loud = ev(40, 2, "cp", 127) + ev(100, 2, "noteon", key, 127) + ev(2600, 2, "cp", 0)
+        others = [e for i in range(15) for e in ev(100, 4 + i % 13, "noteon", (24 + i) if i < 14 else 100, 1)]
+        new = ev(at - 1, 3, "cp", 127) + ev(at, 3, "noteon", 72, 1)
+        for name, first, rest in (("taken over by a 17th note", loud, others + new), ("ended, then the next note", loud + ev(at - 1300, 2, "noteoff", key), new)):
+            (x, _, cx), (y, _, cy) = (run(r, low, ["--secs", repr((n + 0.5) / SR)] + ON + e + rest) for e in (first, []))
+            left = [abs(p - v) for p, v in zip(x, y)] if cx == 0 and cy == 0 and len(x) == n and len(y) == n else []
+            heard, silent, again = (max(left[a:b]) for a, b in ((0, 2600), (at - 400, at - 40), (at, n))) if left else (0.0, 1.0, 1.0)
+            check(heard > 0.1 and silent < 1e-5 and again <= 1e-3, "%d Hz, Q %g, %s: %.1f dBFS (the note itself %.1f)" % (
+                cutoff, q, name, 20 * math.log10(again + 1e-15), 20 * math.log10(heard + 1e-15)))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)
