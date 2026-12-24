@@ -114,7 +114,7 @@ public:
     }
 
     // Once, after the voices are added (message thread): where a voice leaves
-    // its filter's ringing when a new note starts on it.
+    // its filter's ringing when its note ends or a new one takes it over.
     void attachFilterTails() noexcept
     {
         for (int i = 0; i < voices.size(); ++i)
@@ -197,8 +197,8 @@ protected:
     using juce::Synthesiser::renderVoices;
     void renderVoices (juce::AudioBuffer<float>& buffer, int startSample, int numSamples) override
     {
+        filterTails.render (buffer, startSample, numSamples);   // first: a note that ends in this call leaves its tail for the next
         juce::Synthesiser::renderVoices (buffer, startSample, numSamples);
-        filterTails.render (buffer, startSample, numSamples);
     }
 
     void handleMidiEvent (const juce::MidiMessage& m) override

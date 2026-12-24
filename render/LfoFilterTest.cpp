@@ -305,8 +305,18 @@ int main()
                 s.ringing (c, r.y0, r.y1);
                 FilterTails tails;
                 add (tails, r);
-                worst = std::max (worst, off (tails, { r }, 60000));
+                worst = std::max (worst, off (tails, { r }, (int) (3.0 * sr)));
             }
+        // The longest: 20 Hz and Q 10 take 2.6 s, at any sample rate.
+        for (const double sr : rates)
+        {
+            double b[5];
+            LfoSvf::biquad (LfoSvf::fromFQ (20.0, 10.0, sr), b);
+            const Ring r { b[3], b[4], 0.5, 0.5 };
+            FilterTails tails;
+            add (tails, r);
+            worst = std::max (worst, off (tails, { r }, (int) (3.0 * sr)));
+        }
         CHECK (worst <= 1.0e-6, "one tail: %.3g off the filter's ringing (limit 1e-6)", worst);
 
         // Both poles in one place (Q 0.5): the ringing is the slowest to go down, and is drawn to -140 dBFS too.
@@ -320,7 +330,7 @@ int main()
                 const Ring r { b[3], b[4], size, size * (-0.5 * b[3] + std::min (0.5, 2.0 * pi * f / sr)) };
                 FilterTails tails;
                 add (tails, r);
-                slow = std::max (slow, off (tails, { r }, 60000));
+                slow = std::max (slow, off (tails, { r }, (int) (3.0 * sr)));
             }
         CHECK (slow <= 2.0e-7, "one tail, Q 0.5: %.3g off the filter's ringing (limit 2e-7)", slow);
         {

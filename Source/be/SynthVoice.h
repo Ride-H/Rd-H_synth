@@ -267,11 +267,13 @@ public:
         // Voice stays alive while ANY envelope (OSC / FM ops / Noise) is active,
         // so long FM/Noise releases are not cut off (every envelope keeps the voice alive).
         ampCorrFresh = fenvCorrFresh = false;   // from here a note-off follows the first drawn sample
-        taken = {};   // no note has started where the last one ended: it stopped there
        #if RDH_TEST_HOOKS
         relTracePos = blockCtx->pos + startSample + numSamples;   // where a note-off after this call falls
        #endif
-        if (! anyEnvelopeActive()) { finishNote (startSample); return; }
+        // A voice without a note draws nothing. One whose envelopes went idle between
+        // two calls (its note rested at level 0 and was released there) draws this
+        // one: its filter still rings, and is handed over at the end as always.
+        if (! isVoiceActive()) { finishNote (startSample); return; }
 
         // The legacy path's move: a sounding voice joins it (a note that
         // starts during the move too).
@@ -336,7 +338,8 @@ public:
 
         if (! anyEnvelopeActive())
         {
-            takeFilterState();   // for a note that starts on this voice at the next sample
+            takeFilterState();
+            ringOut (blockCtx->pos + startSample + numSamples);   // the envelopes are at 0, the filter is not
             finishNote (startSample + numSamples);
         }
     }
@@ -422,8 +425,8 @@ public:
         taken = {};
     }
 
-    // Where a voice leaves its filter's ringing when a new note starts on it
-    // (nullptr: it is dropped).
+    // Where a voice leaves its filter's ringing when its note ends or a new one
+    // takes it over (nullptr: it is dropped).
     void setFilterTails (rdh::synth::FilterTails* t) noexcept { filterTails = t; }
 
     // Preparing while no voice sounds (at an unchanged sample rate the
@@ -438,17 +441,8 @@ public:
         legPos = -1;
     }
 
-    // Other coefficients for a voice that does not sound: what its last note
-    // left in the filter belongs to the old ones and is dropped. (If that note
-    // ended with the last block, a note that starts with this one finds `taken`
-    // still: it does not go on with it.)
     void setFilterCoefficients (const juce::IIRCoefficients& c)
     {
-        if (! isVoiceActive() && ! filterHas (c, c))
-        {
-            emptyFilter();
-            taken.moving = true;
-        }
         for (auto& f : iirFilter) f.setCoefficients (c);
     }
 
@@ -1862,34 +1856,38 @@ private:
         return blockCtx->filterEnvOn ? filterHas (own (fenv), own (fenv)) : filterHas (own (0.0f), own (1.0f));
     }
 
-    // A note start: the voice's filter still holds what its last note left. A
-    // note that begins with other or moving coefficients, or with another gain
-    // than the filter was last heard with (the gain comes after the filter),
-    // starts from an empty filter, as on a voice that has never sounded. What a
-    // note left that is taken over, or that has ended at this very sample, rings
-    // out by itself; what one left that ended earlier is dropped.
+    // A note start: the voice's filter is empty, or still holds what the note
+    // that it takes over left. A note that begins with other or moving
+    // coefficients, or with another gain than the filter was heard with (the
+    // gain comes after the filter), starts from an empty filter, as on a free
+    // voice; what the old note left rings out by itself.
     void startFilter (double newGain) noexcept
     {
         const double heardWith = taken.live ? taken.gain : noteGainOn ? (double) noteGain : 1.0;
         if (taken.moving || ! juce::exactlyEqual (heardWith, newGain) || ! goesOnWithFilter())
-        {
-            if (taken.live && filterTails != nullptr)
-            {
-                filterTails->add (taken.a1, taken.a2, taken.y0, taken.y1);
-               #if RDH_TEST_HOOKS
-                traceFilterEvent (blockCtx->pos, "tail");
-               #endif
-            }
-            emptyFilter();
-        }
+            ringOut (blockCtx->pos);
         taken = {};
     }
 
-    // A hard stop or a note's end, before anything is reset: the next two
-    // outputs of the sounding voice's filter without input, in the form it has
-    // now, with the voice's gain. They are for a note that starts on the voice
-    // at the very next sample (startFilter); without one they are dropped (the
-    // next call, an auto reduce fade's end, a new sample rate).
+    // What takeFilterState has taken goes on without the voice, from its next
+    // sample (at `pos`), and the voice's filter is empty.
+    void ringOut ([[maybe_unused]] std::int64_t pos) noexcept
+    {
+        if (taken.live && filterTails != nullptr)
+        {
+            filterTails->add (taken.a1, taken.a2, taken.y0, taken.y1);
+           #if RDH_TEST_HOOKS
+            traceFilterEvent (pos, "tail");
+           #endif
+        }
+        dropFilterState();
+    }
+
+    // The end of a note (ringOut) or a hard stop, before anything is reset: the
+    // next two outputs of the sounding voice's filter without input, in the form
+    // it has now, with the voice's gain. After a hard stop a new note that takes
+    // the voice over follows at once (startFilter); without one they are dropped
+    // (an auto reduce fade's end, a new sample rate).
     RDH_NOINLINE void takeFilterState() noexcept
     {
         taken = {};
@@ -2383,10 +2381,10 @@ private:
     bool   joinHave = false;
     float  joinF = 0.0f, joinQ = 0.0f, fenvAmountWas = 0.0f;
     double joinS2F = 0.0, joinS2Q = 0.0;
-    // What a hard stop or a note's end found in the filter (takeFilterState), for
-    // a note that starts there: whether there was a sounding note and whether a
-    // move was under way, the coefficients, the next two outputs, the gain they
-    // were heard with.
+    // What the end of a note or a hard stop found in the filter
+    // (takeFilterState): whether there was a sounding note and whether a move was
+    // under way, the coefficients, the next two outputs, the gain they were heard
+    // with.
     struct TakenFilter
     {
         bool   live = false, moving = false;
