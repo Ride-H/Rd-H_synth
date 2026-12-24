@@ -31,6 +31,10 @@ LFO 1（サイン）をカットオフかレゾナンスに掛ける。float32 �
        （以前のビルドは +26〜+55 dB）。
      - 1 音ずつの演奏: 前の音が終わったボイスで、LFO がカットオフを動かす次の音を弾くと、その音だけを弾いた描画と
        サンプルまで一致すること（以前のビルドは +2.2・+5.7 dBFS、1 音だけなら -11.1・-16.8 dBFS）。
+  8. 5 と同じ測り方で、LFO がフィルターを限界に当てる所でつまみを動かしても、+ 3 dB 以下であること: 矩形の LFO がカットオフを
+     上限まで跳ばす 9 サンプル前に 5000 → 10000、272 サンプル前に 4000 → 6000 に変えたとき（以前のビルドは +25.9・
+     +14.5 dB）と、サインの LFO がレゾナンスを下限の 0.1 まで動かしている音の頭で、レゾナンスを 2 → 1.4 に変えたとき（以前の
+     ビルドは +6.7 dB）。
   どの描画も、0.3〜1.3 s の出力のピークが -20 dBFS 以上であること（音が出ている）。1 と 2 の描画は、同じブロックの長さの
   LFO を使わない描画との差の最大が下限以上であること（LFO が効く深さ。量 1.0・8 Hz は -10 dBFS、量 0.5・2 Hz は
   -25 dBFS、レゾナンスは -18.5 dBFS。深さを半分にすると 9〜14 dB 下がって落ちる）。
@@ -271,6 +275,14 @@ def main():
             print(("  ok   " if ok else "  FAIL ") + "%s: %s" % (name, text), flush=True)
             if not ok:
                 fails.append(name)
+
+        print("== 8. a knob moved while the LFO takes the filter to a limit (the same measure as 5)")
+        for old, new, amount, block, k, d in ((5000.0, 10000.0, 0.8, 441, 52, 9), (4000.0, 6000.0, 0.7, 300, 36, 272)):
+            knob("square LFO to the cutoff's upper limit, cutoff %.0f -> %.0f, %d samples before its jump up" % (old, new, d),
+                 dict(lfo(SR / (k * block + d), amount), lfo1_wave=3, filterResonance=5.0, attack=0.02), block, k * block, "filterCutoff", old, new)
+        env = {"attack": 0.02, "filter_env_amount": 0.3, "filter_env_attack": 0.05, "filter_env_decay": 0.5, "filter_env_sustain": 0.5}
+        knob("start of a note, LFO (sine) on the resonance down to its lower limit, resonance 2 -> 1.4",
+             dict(lfo(20.0, 0.4, dest=2), filterCutoff=1000.0, **env), 441, 4 * 441, "filterResonance", 2.0, 1.4)
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)

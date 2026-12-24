@@ -122,6 +122,7 @@ public:
         fenvCorr.setTiming (0.0025, newRate, 1.0e-5);
         corrF.setTiming (0.006, newRate / 16.0, 1.0e-4); // tau 6 ms, every 16 samples (log2)
         corrQ.setTiming (0.006, newRate / 16.0, 1.0e-4);
+        for (auto& k : knob) k.move.setTiming (0.006, newRate / 16.0, 1.0e-4);
         endRamps();
     }
 
@@ -524,7 +525,7 @@ public:
         if (lfoPath && blockCtx->lfo != nullptr)   // the LFO path: the values at the block's first multiple of 16
         {
             const auto& c = *blockCtx->lfo;
-            c.filterAt (c.grid, lfoNotes, c.notePath ? lfoNumNotes : 0, baseF, baseQ);
+            lfoFilterAt (c, lfoNotes, c.notePath ? lfoNumNotes : 0, c.grid, baseF, baseQ);
             keepLfoRef (c);
             // From the values looked ahead for that point before the change, not
             // from those in use: a jump of the LFO between the two would go into
@@ -607,7 +608,9 @@ public:
     // difference to the corrections. Both sides are evaluated with this block's
     // LFO phases and increments, so the difference holds only the compared
     // values (not a rate change, which could put a waveform's jump between
-    // them).
+    // them). The cutoff and the resonance knob move by glides of their own
+    // (KnobGlide): a fixed difference would be wrong once the LFO has moved on,
+    // at the limits and where it adds to a low resonance.
     void lfoFilterBlock() noexcept
     {
         joinHave = false;
@@ -647,8 +650,10 @@ public:
             }
             lfoRef.start = c->start;
             float fP, qP, fC, qC;
-            lfoRef.filterAt (c->grid, lfoRefNotes, lfoRefNumNotes, fP, qP);
-            c->filterAt (c->grid, lfoNotes, nn, fC, qC);
+            lfoFilterAt (lfoRef, lfoRefNotes, lfoRefNumNotes, c->grid, fP, qP);
+            knob[0].to (lfoRef.cutoff, c->cutoff);
+            knob[1].to (lfoRef.resonance, c->resonance);
+            lfoFilterAt (*c, lfoNotes, nn, c->grid, fC, qC);
             const double dF = std::log2 ((double) fP) - std::log2 ((double) fC);
             const double dQ = std::log2 ((double) qP) - std::log2 ((double) qC);
             joinF = fP;
@@ -1616,6 +1621,7 @@ private:
         filterMoving = true;
         filterMoveLegacy = false;
         lfoPath = blockCtx->lfo != nullptr;
+        for (auto& k : knob) k.move.stop();
         dfLoad = true;
         dfNote = noteStart && fenvSvf;
         svfOn = false;
@@ -1766,6 +1772,7 @@ private:
     {
         svfHaveNext = false;   // looked ahead without the LFO: not a start for beginVoiceFilterMove
         lfoPath = true;
+        for (auto& k : knob) k.move.stop();
         beginVoiceFilterMove (false, false);
         if (! filterMoving || filterMoveLegacy)
             lfoPath = false;
@@ -1777,6 +1784,28 @@ private:
         if (lfoPath)
             traceFilterEvent (blockCtx->pos, "enter");
        #endif
+    }
+
+    // A context's cutoff and resonance for this voice at running position `at`.
+    // After a change of the cutoff or resonance knob the filter moves, in log2,
+    // from what the old knob value gives there to what the new one gives, each
+    // with the LFO and within the limits: where the LFO holds both at a limit
+    // the filter stays at it.
+    void lfoFilterAt (const rdh::synth::LfoFilterContext& c, const rdh::synth::LfoFilterContext::NoteTerm* notes, int numNotes,
+                      std::int64_t at, float& cutoffHz, float& reso) const noexcept
+    {
+        const auto m = c.matrixAt (at, notes, numNotes);
+        c.with (m, c.cutoff, c.resonance, cutoffHz, reso);
+        if (knob[0].move.active || knob[1].move.active)
+            knobsAt (c, m, cutoffHz, reso);
+    }
+
+    RDH_NOINLINE void knobsAt (const rdh::synth::LfoFilterContext& c, rdh::synth::LfoFilterContext::Matrix m, float& cutoffHz, float& reso) const noexcept
+    {
+        float f, q;
+        c.with (m, knob[0].from, knob[1].from, f, q);
+        cutoffHz = juce::jlimit (20.0f, c.cutoffMax, knob[0].between (f, cutoffHz));
+        reso     = juce::jlimit (0.1f, 10.0f, knob[1].between (q, reso));
     }
 
     // The LFO no longer moves the filter: on the voice filter path the move is
@@ -1958,7 +1987,7 @@ private:
     {
         float fC = voiceBase, qC = resoTarget;
         if (const auto* lc = blockCtx->lfo)
-            lc->filterAt (at, lfoNotes, lc->notePath ? lfoNumNotes : 0, fC, qC);
+            lfoFilterAt (*lc, lfoNotes, lc->notePath ? lfoNumNotes : 0, at, fC, qC);
         const float  eff = juce::jlimit (20.0f, (float) (sr * 0.49), fC * std::exp2f (fenv * filterEnvAmount * 7.0f));
         const double fq  = corrF.active ? juce::jlimit (20.0, sr * 0.49, std::exp2 (std::log2 ((double) eff) + corrF.s2)) : (double) eff;
         const double qq  = corrQ.active ? juce::jlimit (0.1, 10.0, std::exp2 (std::log2 ((double) qC) + corrQ.s2)) : (double) qC;
@@ -2080,6 +2109,7 @@ private:
         {
             if (corrF.active) corrF.step();
             if (corrQ.active) corrQ.step();
+            for (auto& k : knob) k.step();
         }
         if (dfWarm < 2)   // entering: two samples as the transposed form, collecting the history
         {
@@ -2376,6 +2406,53 @@ private:
     bool fenvSvf = false, dfNote = false, fenvHold = false, heldFirst = false;
     std::uint8_t heldStep = 16;
     int  svfMask = 7;
+    // The cutoff and the resonance knob on the LFO path: a glide in log2 that
+    // keeps its value and speed when the knob moves on (automation in short
+    // blocks), and the knob value it comes from. Both ways onto the path begin
+    // without one.
+    struct KnobGlide
+    {
+        rdh::synth::TwoPoleGlide move;
+        float from = 0.0f;
+
+        void to (float was, float now) noexcept
+        {
+            if (juce::exactlyEqual (was, now))
+                return;
+            move.moveTo (std::log2 ((double) was), std::log2 ((double) now));
+            begin();
+        }
+
+        // Every 16 samples. A speed kept from an earlier change can carry the
+        // glide on past where it came from, or past the target: then it comes
+        // from where it is, so the filter stays between two values that a knob
+        // value gives.
+        void step() noexcept
+        {
+            if (! move.active)
+                return;
+            move.step();
+            const double d = move.s2 - move.target;
+            if (d * start <= 0.0 || std::abs (d) > std::abs (start))
+                begin();
+        }
+
+        // Between what `from` and what the knob's new value give, in log2.
+        float between (float a, float b) const noexcept
+        {
+            return move.active && std::abs (start) > 0.0 ? (float) (b * std::exp2 ((move.s2 - move.target) / start * std::log2 ((double) a / b))) : b;
+        }
+
+    private:
+        void begin() noexcept
+        {
+            start = move.s2 - move.target;
+            from  = (float) std::exp2 (move.s2);
+        }
+
+        double start = 0.0;
+    };
+    KnobGlide knob[2];
     // The old settings' filter values at the block's first multiple of 16, and
     // the corrections before the join (lfoFilterBlock -> beginVoiceFilterMove).
     bool   joinHave = false;
