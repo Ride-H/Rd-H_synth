@@ -131,6 +131,7 @@ public:
     //--- routing info (read by voice renderer) --------------------------------
     float getFilterSend() const { return filterSend; }
     float getDirectOut()  const { return directOut;  }
+    bool  feedsFilter()   const noexcept { return enabled && level > 0.0f && filterSend > 0.0f; }
 
 private:
     enum Setting { Level, FilterSend, DirectOut, Sustain, numSettings };

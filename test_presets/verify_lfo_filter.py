@@ -35,6 +35,9 @@ LFO 1（サイン）をカットオフかレゾナンスに掛ける。float32 �
      上限まで跳ばす 9 サンプル前に 5000 → 10000、272 サンプル前に 4000 → 6000 に変えたとき（以前のビルドは +25.9・
      +14.5 dB）と、サインの LFO がレゾナンスを下限の 0.1 まで動かしている音の頭で、レゾナンスを 2 → 1.4 に変えたとき（以前の
      ビルドは +6.7 dB）。
+  9. 白色ノイズを混ぜた音で、LFO のノコギリ波・矩形波がカットオフを一番上から一気に下げても、とても大きな音にならないこと:
+     カットオフ 4000・ノイズの音量 0.5・LFO 1（2 Hz）→ カットオフ 量 1.0 の 4 つの設定で、出力のピークが、カットオフを 20 Hz〜
+     20 kHz の 13 か所に止めた同じ音のピークの最大 + 6 dB 以下であること（以前のビルドは +9.0〜+13.2 dB）。
   どの描画も、0.3〜1.3 s の出力のピークが -20 dBFS 以上であること（音が出ている）。1 と 2 の描画は、同じブロックの長さの
   LFO を使わない描画との差の最大が下限以上であること（LFO が効く深さ。量 1.0・8 Hz は -10 dBFS、量 0.5・2 Hz は
   -25 dBFS、レゾナンスは -18.5 dBFS。深さを半分にすると 9〜14 dB 下がって落ちる）。
@@ -283,6 +286,24 @@ def main():
         env = {"attack": 0.02, "filter_env_amount": 0.3, "filter_env_attack": 0.05, "filter_env_decay": 0.5, "filter_env_sustain": 0.5}
         knob("start of a note, LFO (sine) on the resonance down to its lower limit, resonance 2 -> 1.4",
              dict(lfo(20.0, 0.4, dest=2), filterCutoff=1000.0, **env), 441, 4 * 441, "filterResonance", 2.0, 1.4)
+
+        print("== 9. white noise, and an LFO that takes the cutoff from the top down at once (peak, against the cutoff held at 13 places)")
+        for sr, wave, q in ((48000, 2, 2.0), (48000, 2, 5.0), (48000, 2, 10.0), (44100, 3, 10.0)):
+            ov = dict(waveType=1, volume=0.7, filterCutoff=4000.0, filterResonance=q, noise_enable=1, noise_type=0, noise_level=0.5, noise_filter_send=1.0,
+                      noise_direct_out=0.0, noise_eg_attack=0.001, noise_eg_sustain=1.0)
+            events, n = ["--noise-seed", 1] + notes(100, [48]), 2 * sr
+            x = play(r, work, dict(ov, **dict(lfo(2.0, 1.0), lfo1_wave=wave)), events, n, sr, 512)
+            still = [play(r, work, dict(ov, filterCutoff=round(20 * 1000 ** (i / 12), 1)), events, n, sr, 512) for i in range(13)]
+            name = "%s LFO, Q %g, %d Hz" % (("saw", "square")[wave - 2], q, sr)
+            if x is None or None in still:
+                ok, text = False, "render failed or not finite"
+            else:
+                peak, most = db(max(abs(v) for v in x)), max(db(max(abs(v) for v in y)) for y in still)
+                ok = peak <= most + 6.0 and most >= -10.0
+                text = "%.1f dBFS, held still at most %.1f dBFS (limit +6 dB over it: %+.1f)" % (peak, most, peak - most)
+            print(("  ok   " if ok else "  FAIL ") + "%s: %s" % (name, text), flush=True)
+            if not ok:
+                fails.append(name)
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)

@@ -2099,11 +2099,25 @@ private:
     // the input / output history as the filter would.
     void setLfoSvfCoeffs (const rdh::synth::LfoSvf::Coeffs& c) noexcept
     {
+        const double was = svfC.g;
         svfC = c;
         double b[5];
         rdh::synth::LfoSvf::biquad (c, b);
         for (int i = 0; i < 5; ++i)
             dfC[i] = (float) b[i];
+        if (lfoPath && was > 1.0)
+            leaveTop (was);
+    }
+
+    // The cutoff was above a quarter of the sample rate (g = `was` > 1) at the
+    // last sample. Where an LFO moves the cutoff of filtered noise and takes it
+    // down from there, the part of the filter's state that comes from up there
+    // goes with it: the noise fills that part, and a square or saw LFO would let
+    // it out as a very loud ringing. Every other sound stays as it is.
+    RDH_NOINLINE void leaveTop (double was) noexcept
+    {
+        if (svfOn && svfC.g < was && noiseGen.feedsFilter() && blockCtx->lfo != nullptr && blockCtx->lfo->movesCutoff())
+            lfoSvf.fall (was, juce::jmax (1.0, svfC.g), dfY1);
     }
 
     // The filter takes over from the direct form I history and the biquad in

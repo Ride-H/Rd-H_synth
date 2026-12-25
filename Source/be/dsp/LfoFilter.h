@@ -60,6 +60,23 @@ struct LfoSvf
         return v2;
     }
 
+    // The cutoff falls after the last sample, which was drawn with `from` (g). The
+    // state is the last outputs of the two integrators (the second's is y, the
+    // filter's own) plus g times what went into them. With the cutoff near half
+    // the sample rate g is far above 1, and for a sound's highest frequencies
+    // that part is many times the outputs: not heard there, but a filter with a
+    // lower cutoff would ring with all of it. It becomes what the lower g `to`
+    // gives for the same outputs and inputs. The outputs are the mean of the
+    // state before and after the last sample, so the new state lies between that
+    // mean and the present one: never longer than the longer of the two, and
+    // without input the state still never grows beyond where it began.
+    void fall (double from, double to, float y) noexcept
+    {
+        const double v1 = (ic2 - y) / from, w = to / from;
+        ic1 = (float) (v1 + w * (ic1 - v1));
+        ic2 = (float) (y + w * (ic2 - y));
+    }
+
     // The state that continues a direct form I with the biquad of the same
     // values and the history x1, x2 (inputs), y1, y2 (outputs), through the
     // transposed direct form II state (in double: the inverse is poorly
@@ -158,6 +175,15 @@ struct LfoFilterContext
     void filterAt (std::int64_t pos, const NoteTerm* notes, int numNotes, float& cutoffHz, float& reso) const noexcept
     {
         with (matrixAt (pos, notes, numNotes), cutoff, resonance, cutoffHz, reso);
+    }
+
+    // Whether an LFO moves the cutoff (and not only the resonance).
+    bool movesCutoff() const noexcept
+    {
+        for (int k = 0; k < numTerms; ++k)
+            if (terms[k].lfo >= 0 && terms[k].dest == ModMatrix::DstCutoff && ! juce::exactlyEqual (lfo[terms[k].lfo].depth, 0.0f))
+                return true;
+        return false;
     }
 
     // The matrix's part of them: a factor on the cutoff, and what the resonance gets.

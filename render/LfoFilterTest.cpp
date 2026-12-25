@@ -18,6 +18,10 @@
 // 7. Tails: each one is that ringing until it is below -140 dBFS, in blocks of
 //    any length; the same filter's ring as one; without room the quietest is
 //    given up; what does not decay or is not finite is not taken.
+// 8. Before the cutoff falls from near half the sample rate: the state becomes
+//    what the lower g gives for the same outputs and inputs, still never grows
+//    without input, and white noise no longer leaves a ringing many times
+//    larger than itself.
 #include <JuceHeader.h>
 #include "FilterTails.h"
 #include "LfoFilter.h"
@@ -404,6 +408,71 @@ int main()
             CHECK (juce::exactlyEqual (e, 0.0), "nothing to draw, but %.3g is drawn", e);
         }
         std::printf ("7. tails: one is at most %.3g off the filter's ringing\n", worst);
+    }
+
+    // ---- 8. the cutoff falls from near half the sample rate --------------------------
+    {
+        const auto anyG = [&] (double lo) { return LfoSvf::fromGK (std::exp (uni (std::log (lo), std::log (std::tan (pi * 0.49)))), std::exp (uni (std::log (0.1), std::log (10.0)))); };
+        double off = 0.0;
+        for (int t = 0; t < 4000; ++t)
+        {
+            const auto c = anyG (1.0);
+            const double to = std::exp (uni (0.0, std::log (c.g)));
+            LfoSvf s;
+            for (int i = 0; i < 20; ++i)
+                s.process (c, (float) uni (-1.0, 1.0));
+            const float x = (float) uni (-1.0, 1.0);
+            const double a1 = 1.0 / (1.0 + c.g * (c.g + c.k)), v1 = a1 * s.ic1 + c.g * a1 * (x - s.ic2), v2 = s.ic2 + c.g * v1;   // the integrators' outputs
+            const float y = s.process (c, x);
+            const double size = std::hypot ((double) s.ic1, (double) s.ic2) + 1.0;
+            s.fall (c.g, to, y);
+            off = std::max (off, std::max (std::abs (s.ic1 - (v1 + to * (x - c.k * v1 - v2))), std::abs (s.ic2 - (v2 + to * v1))) / size);
+        }
+        CHECK (off <= 1.0e-5, "fall: %.3g of the state off what the lower g gives (limit 1e-5)", off);
+
+        double norm = 0.0;
+        for (int t = 0; t < 120; ++t)
+        {
+            LfoSvf s;
+            s.ic1 = (float) uni (-1.0, 1.0); s.ic2 = (float) uni (-1.0, 1.0);
+            const double n0 = std::hypot ((double) s.ic1, (double) s.ic2);
+            const double lo = (t % 2) == 0 ? std::tan (pi * 20.0 / 192000.0) : 0.5;   // over the whole range, and mostly above 1
+            auto c = anyG (lo);
+            for (int i = 0; i < 10000; ++i)
+            {
+                const float y = s.process (c, 0.0f);
+                norm = std::max (norm, std::hypot ((double) s.ic1, (double) s.ic2) / n0);
+                if (i % (t % 3 == 0 ? 1 : 8) != 0)
+                    continue;
+                const auto next = anyG (lo);
+                if (c.g > 1.0 && next.g < c.g)
+                    s.fall (c.g, std::max (1.0, next.g), y);
+                norm = std::max (norm, std::hypot ((double) s.ic1, (double) s.ic2) / n0);
+                c = next;
+            }
+        }
+        CHECK (norm <= 1.0 + 1.0e-6, "fall, zero input: the state grew to %.9g of its start (limit 1 + 1e-6)", norm);
+
+        double left[2] = { 0.0, 0.0 }, most = 0.0;   // without and with fall()
+        for (const double sr : rates)
+            for (int t = 0; t < 100; ++t)
+            {
+                const auto high = LfoSvf::fromFQ (0.49 * sr, 10.0, sr), low = LfoSvf::fromFQ (500.0, 10.0, sr);
+                LfoSvf s;
+                float y = 0.0f;
+                for (int i = 0; i < 2000; ++i)
+                    most = std::max (most, (double) std::abs (y = s.process (high, (float) uni (-1.0, 1.0))));
+                for (const bool with : { false, true })
+                {
+                    LfoSvf r = s;
+                    if (with)
+                        r.fall (high.g, 1.0, y);
+                    for (int i = 0; i < (int) (0.01 * sr); ++i)
+                        left[with ? 1 : 0] = std::max (left[with ? 1 : 0], (double) std::abs (r.process (low, 0.0f)));
+                }
+            }
+        CHECK (left[0] >= 5.0 * most && left[1] <= 1.5 * most, "white noise, then 500 Hz: the ringing is %.3g of the noise's peak (limit 1.5; without fall %.3g, at least 5)", left[1] / most, left[0] / most);
+        std::printf ("8. falling: %.3g of the state off, largest state norm %.9g of the start, %.3g of white noise's peak left (without fall %.3g)\n", off, norm, left[1] / most, left[0] / most);
     }
 
     std::printf ("%d checks, %d failures\n", checks, failures);
