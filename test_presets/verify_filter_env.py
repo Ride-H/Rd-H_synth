@@ -27,6 +27,9 @@
      サンプルまで一致すること（前のノートのフィルターの響きが残っていないこと）。
   10. 音を鳴らしている途中で量を 0 からマイナスへ一度に動かし、フィルターが速く閉じるとき、そこから先のピークが、同じ音を
      途中のどのカットオフに止めたときよりも 6 dB を超えて大きくならないこと。閉じている途中で離鍵しても同じこと。
+  11. 音を鳴らしている途中で量を動かし、動いている間にエンベロープが速く 0 へ戻るとき（すぐの離鍵・短いディケイ）、そこから先の
+     ピークが、同じ音を途中のどのカットオフに止めたときよりも 6 dB を超えて大きくならないこと（量は一度に、または 1 ブロックずつ動かす。
+     量を 0 にして 27 ms 後に動かし、すぐ離鍵する場面も見る）。
   どの描画も、出力のピークが -30 dBFS 以上であること（音が出ている）。1・2・3・6・8 の描画は、量 0 の同じ描画との差の
   最大が下限以上であること（エンベロープが効いている。量を半分にすると約 3 dB 下がって落ちる）。
 """
@@ -68,14 +71,14 @@ def write_preset(path, overrides):
 
 def render(r, work, overrides, notes, secs, block=512, wheel=None, event=None):
     """Left channel, or None. notes: (sample, note number, on) in time order; wheel: the mod wheel's value from the start;
-    event: (block, parameter, value), a change at that block's start."""
+    event: (block, parameter, value), a change at that block's start, or a list of them."""
     preset, raw = os.path.join(work, "p.rdhs"), os.path.join(work, "out.f32")
     write_preset(preset, dict(BASE, **overrides))
     cmd = [r, preset, os.devnull, "--secs", str(secs), "--sr", str(SR), "--block", str(block), "--raw-f32", raw]
     if wheel is not None:
         cmd += ["--midi2", "@0", "1", "cc", "1", str(wheel)]
-    if event is not None:
-        cmd += ["--event", repr((event[0] * block + 0.5) / (int(secs * SR) + 0.5)), event[1], str(event[2])]
+    for e in event if isinstance(event, list) else [event] if event is not None else []:
+        cmd += ["--event", repr((e[0] * block + 0.5) / (int(secs * SR) + 0.5)), e[1], str(e[2])]
     for at, key, on in notes:
         cmd += ["--midi2", "@%d" % at, "1", "noteon" if on else "noteoff", str(key), "100" if on else "0"]
     p = subprocess.run(cmd, capture_output=True, text=True)
@@ -234,6 +237,21 @@ def main():
             level, most = peak(x[a:]), max(peak(y[t:]) for y in still)
             report(level <= most + 6.0 and peak(x) >= -30.0, "%d note(s), cutoff %.0f, Q %.3g, amount 0 -> %.2f%s: %.1f dBFS, held still at most %.1f (limit +6 dB over it: %+.1f)"
                    % (len(keys), cutoff, q, amount, ", note-off %.0f ms later" % off if off else "", level, most, level - most))
+        print("== 11. the amount moves while the envelope goes back to 0 fast: the peak from there on, over the same notes with the filter held still on its way")
+        for q, start, decay, sustain, release, steps, off, rest in ((5.0, -0.3, 0.05, 1.0, 0.002, 1, 1.0, 0), (10.0, -0.3, 0.05, 1.0, 0.002, 1, 1.0, 0), (10.0, 0.0, 0.005, 0.0, 0.3, 7, None, 0), (10.0, 0.0, 0.02, 0.0, 0.3, 14, None, 0),
+                                                              (10.0, -0.3, 0.05, 1.0, 0.002, 1, 1.0, 20)):
+            b, k = 64, 207
+            t, notes = b * k, [(160, 72, True)] + ([(b * k + ms(off), 72, False)] if off else [])
+            ov = dict(waveType=2, filterResonance=q, filter_env_amount=start, filter_env_attack=0.003, filter_env_decay=decay, filter_env_sustain=sustain, filter_env_release=release, release=0.3)
+            moves = ([(k - rest, "filter_env_amount", 0.0)] if rest else []) + [(k + i, "filter_env_amount", round(start + (-0.8 - start) * (i + 1) / steps, 6)) for i in range(steps)]
+            x = render(r, work, dict(ov, filterCutoff=250.0), notes, 0.6, block=b, event=moves)
+            still = [render(r, work, dict(ov, filter_env_amount=0.0, filterCutoff=max(20.0, 250.0 * 2 ** (-5.6 * i / 8))), notes, 0.6, block=b) for i in range(9)]
+            if x is None or None in still:
+                report(False, "render failed")
+                continue
+            level, most = peak(x[t:]), max(peak(y[t:]) for y in still)
+            report(level <= most + 6.0 and peak(x) >= -30.0, "Q %.0f, amount %.1f -> %s-0.8 in %d block(s), %s: %.1f dBFS, held still at most %.1f (limit +6 dB over it: %+.1f)"
+                   % (q, start, "0 -> " if rest else "", steps, "note-off %.0f ms later" % off if off else "decay %.0f ms" % (1000 * decay), level, most, level - most))
 
     print("RESULT:", "PASS" if not fails else "FAIL (%d)" % len(fails))
     sys.exit(1 if fails else 0)

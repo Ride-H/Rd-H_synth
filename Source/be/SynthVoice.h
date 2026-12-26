@@ -124,6 +124,7 @@ public:
         corrF.setTiming (0.006, newRate / 16.0, 1.0e-4); // tau 6 ms, every 16 samples (log2)
         corrQ.setTiming (0.006, newRate / 16.0, 1.0e-4);
         for (auto& k : knob) k.move.setTiming (0.006, newRate / 16.0, 1.0e-4);
+        envOctaves.move.setTiming (0.006, newRate / 16.0, 1.0e-4);
         endRamps();
     }
 
@@ -418,6 +419,7 @@ public:
         fenvCorrFresh = false;
         corrF.stop();
         corrQ.stop();
+        endAmountMove();
         fineUntil = moveUntil = 0;
         if (filterMoving && filterMoveLegacy)
             for (auto& fl : iirFilter) fl.setCoefficients (legFinal());
@@ -521,11 +523,7 @@ public:
             cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
         voiceBase = cutoffSmoothed.getCurrentValue();
         float baseF = voiceBase, baseQ = resoTarget;
-        // The envelope at rest: its next value (a new sustain, joined by
-        // fenvCorr). Moving: the value it has, for its next step is its own
-        // motion, not a jump for the correction to take back.
-        rdh::synth::Envelope e = filterEnv;
-        const float fenv = (blockCtx->filterEnvOn && filterEnv.isMoving() ? filterEnv.getValue() : e.getNextSample()) + (float) fenvCorr.s2;
+        const float fenv = envelopeNow();
         const double sr = getSampleRate();
         if (lfoPath && blockCtx->lfo != nullptr)   // the LFO path: the values at the block's first multiple of 16
         {
@@ -543,13 +541,14 @@ public:
             else if (joinHave)
             {
                 const float fP = joinF < 0.0f ? baseF : joinF, qP = joinF < 0.0f ? baseQ : joinQ;
-                const float effP = juce::jlimit (20.0f, (float) (sr * 0.49), fP * std::exp2f (fenv * fenvAmountWas * 7.0f));
+                const float effP = envOctaves.move.active ? withEnvelope (fP, fenv, sr)
+                                                          : juce::jlimit (20.0f, (float) (sr * 0.49), fP * std::exp2f (fenv * fenvAmountWas * 7.0f));
                 f0 = juce::jlimit (20.0, sr * 0.49, std::exp2 (std::log2 ((double) effP) + joinS2F));
                 q0 = juce::jlimit (0.1, 10.0, std::exp2 (std::log2 ((double) qP) + joinS2Q));
             }
         }
         joinHave = false;
-        const double eff = juce::jlimit (20.0, sr * 0.49, (double) (baseF * std::exp2f (fenv * filterEnvAmount * 7.0f)));
+        const double eff = (double) withEnvelope (baseF, fenv, sr);
         corrF.offset (std::log2 (f0) - std::log2 (eff) - corrF.s2);
         corrQ.offset (std::log2 (q0) - std::log2 ((double) baseQ) - corrQ.s2);
         if (egStarts && (fenvSvf || fenvHold))
@@ -571,10 +570,8 @@ public:
             return;
         cutoffSmoothed.setCurrentAndTargetValue (cutoffSmoothed.getTargetValue());
         voiceBase = cutoffSmoothed.getCurrentValue();
-        rdh::synth::Envelope e = filterEnv;
-        const float fenv = (blockCtx->filterEnvOn && filterEnv.isMoving() ? filterEnv.getValue() : e.getNextSample()) + (float) fenvCorr.s2;
-        const float up   = std::exp2f (fenv * filterEnvAmount * 7.0f);
-        const auto  at   = [&] (float base) { return std::log2 ((double) juce::jlimit (20.0f, (float) (getSampleRate() * 0.49), base * up)); };
+        const float fenv = envelopeNow();
+        const auto  at   = [&] (float base) { return std::log2 ((double) withEnvelope (base, fenv, getSampleRate())); };
         corrF.offset (at (cutoffWas) - at (voiceBase));
         corrQ.offset (std::log2 ((double) resoWas) - std::log2 ((double) resoTarget));
         beginFilterMove (false);
@@ -735,9 +732,17 @@ public:
             startSvfMove (false);
     }
 
-    // Every block, before filterEnvBlock and lfoFilterBlock: the last block's
-    // amount is kept, and what lfoFilterBlock kept in the last block is dropped.
-    void setFilterEnvAmount (float a)                          { fenvAmountWas = filterEnvAmount; filterEnvAmount = a; joinHave = false; }
+    // Every block, before the filter target, filterEnvBlock and lfoFilterBlock:
+    // the amount in use at the end of the last block is kept, and what lfoFilterBlock kept in the last
+    // block is dropped. `pathOn`: the voice filter path in this block (the
+    // voice's own flag is still the last block's).
+    void setFilterEnvAmount (float a, bool pathOn) noexcept
+    {
+        joinHave = false;
+        fenvAmountWas = amountInUse;
+        if (! juce::exactlyEqual (a, filterEnvAmount))
+            changeFilterEnvAmount (a, pathOn);
+    }
     void setPitchModFactor  (double f)                         { pitchModFactor = f; }
 
     void setFMPitchRatioFactors (float pitchFactor, const float* ratioFactorPerOp)
@@ -1538,7 +1543,10 @@ private:
         }
         filterMoveLegacy = legacyKind;
         if (legacyKind)
+        {
             lfoPath = svfOn = fenvSvf = fenvHold = false;
+            endAmountMove();
+        }
     }
 
     // A move that begins on an empty filter runs as direct form I from its
@@ -1677,10 +1685,99 @@ private:
         return (std::int64_t) std::ceil ((juce::jmin (0.05, (double) filterEnv.getParameters().attack) + 0.02) * sr);
     }
 
+    // The envelope's value for a move that starts now. At rest: its next value (a
+    // new sustain, joined by fenvCorr). Moving: the value it has, for its next
+    // step is its own motion, not a jump for the correction to take back.
+    float envelopeNow() const noexcept
+    {
+        rdh::synth::Envelope e = filterEnv;
+        return (blockCtx->filterEnvOn && filterEnv.isMoving() ? filterEnv.getValue() : e.getNextSample()) + (float) fenvCorr.s2;
+    }
+
+    // A base cutoff with the filter envelope at `fenv`, within the limits. While
+    // the amount is on its way (envOctaves), in log2 between what the amount it
+    // comes from and the new one give there: when the envelope goes back to 0
+    // meanwhile, both go back to the base, and so does the cutoff.
+    float withEnvelope (float base, float fenv, double sr) const noexcept
+    {
+        const float to = juce::jlimit (20.0f, (float) (sr * 0.49), base * std::exp2f (fenv * filterEnvAmount * 7.0f));
+        return envOctaves.move.active ? withMovingAmount (base, fenv, sr, to) : to;
+    }
+
+    RDH_NOINLINE float withMovingAmount (float base, float fenv, double sr, float to) const noexcept
+    {
+        return juce::jlimit (20.0f, (float) (sr * 0.49), envOctaves.between (cutoffFrom (base, fenv, sr), to));
+    }
+
+    float cutoffFrom (float base, float fenv, double sr) const noexcept   // what the amount it comes from gives
+    {
+        return juce::jlimit (20.0f, (float) (sr * 0.49), base * std::exp2f (fenv * (float) envOctaves.comesFrom()));
+    }
+
+    RDH_NOINLINE void stepAmount() noexcept
+    {
+        envOctaves.move.step();
+        amountInUse = envOctaves.move.active ? (float) (envOctaves.move.s2 / 7.0) : filterEnvAmount;
+    }
+
+    void endAmountMove() noexcept
+    {
+        envOctaves.move.stop();
+        amountInUse = filterEnvAmount;
+    }
+
+    // The amount changed. A sounding voice moves the amount itself, not the cutoff
+    // by a fixed difference: that would stay when the envelope goes back to 0 (a
+    // note-off, a short decay) and carry the cutoff far past the base. So too when
+    // the amount leaves 0 and the envelope, which stood still meanwhile, is up. A
+    // change on the way starts from the amount that gives the cutoff in use (within
+    // the limits), with the speed the cutoff has.
+    // To 0 the correction does the move (beginVoiceFilterMove): the envelope no
+    // longer counts, so nothing is added to it.
+    RDH_NOINLINE void changeFilterEnvAmount (float a, bool pathOn) noexcept
+    {
+        const float was = filterEnvAmount;
+        const float fenv = envelopeNow();
+        const bool onWay = envOctaves.move.active, place = onWay && fenv > 1.0e-3f;
+        const double sr = getSampleRate();
+        float base = voiceBase, q = resoTarget;
+        if (onWay && lfoPath)
+            lfoFilterAt (lfoRef, lfoRefNotes, lfoRefNumNotes, blockCtx->pos, base, q);
+        // The amount (in octaves) that gives the cutoff in use, within the limits: the
+        // one the glide is at, unless a limit cuts one of its two sides.
+        const auto inUse = [&]
+        {
+            const double now = std::log2 ((double) withEnvelope (base, fenv, sr) / (double) base), at = envOctaves.move.s2;
+            const double plain = std::log2 ((double) juce::jlimit (20.0f, (float) (sr * 0.49), base * std::exp2f (fenv * (float) at)) / (double) base);
+            return std::abs (plain - now) < 1.0e-5 ? at : now / (double) fenv;
+        };
+        if (! pathOn || ! blockCtx->filterEnvOn || ! blockCtx->rampsAllowed || ! isVoiceActive() || (! voiceFilterPath && fenv < 1.0e-3f))
+        {
+            if (place && lfoPath)
+                fenvAmountWas = (float) (inUse() / 7.0);   // for beginVoiceFilterMove, whose limits come after it
+            filterEnvAmount = a;
+            endAmountMove();
+            return;
+        }
+        const auto rate = [&] { return envOctaves.rate (cutoffFrom (base, fenv, sr), juce::jlimit (20.0f, (float) (sr * 0.49), base * std::exp2f (fenv * filterEnvAmount * 7.0f))); };
+        const double before = place ? rate() : 0.0;
+        if (place)
+            envOctaves.place (inUse());
+        envOctaves.toLog (7.0 * (double) was, 7.0 * (double) a);
+        filterEnvAmount = a;
+        amountInUse = (float) (envOctaves.move.s2 / 7.0);
+        if (onWay)
+            envOctaves.widen();
+        if (place)
+            envOctaves.speedBy (before, rate());
+        if (voiceFilterPath)   // entering it: beginVoiceFilterMove, later in this block
+            beginFilterMove (false);
+    }
+
     // How far the envelope's stage moves the cutoff in 16 samples, in octaves (a
     // cutoff held at its limits is not told apart), and the speeds from which
     // its coefficients are computed every 4 and every 2 samples.
-    float fenvSpeed() const noexcept { return std::abs (filterEnvAmount) * 7.0f * 16.0f * filterEnv.getStageRate(); }
+    float fenvSpeed() const noexcept { return std::abs (amountInUse) * 7.0f * 16.0f * filterEnv.getStageRate(); }
     static constexpr float kFenvFast = 0.02f, kFenvVeryFast = 0.25f;
 
     // A note start (`noteStart`) or a reset on the state-variable filter: the
@@ -1692,6 +1789,7 @@ private:
         filterMoveLegacy = false;
         lfoPath = blockCtx->lfo != nullptr;
         for (auto& k : knob) k.move.stop();
+        endAmountMove();
         dfLoad = true;
         dfNote = noteStart && fenvSvf;
         svfOn = false;
@@ -1750,9 +1848,9 @@ private:
                 const float speed = fenvSpeed();
                 heldStep = speed > kFenvVeryFast ? 2 : speed > kFenvFast || pos < fineUntil ? 4 : 16;
             }
-            // 16 samples at once, but 4 where a stage may end: the next one may need the finer steps.
+            // 16 samples at once, but 4 where a stage may end or the amount is on its way: the next one may need the finer steps.
             const int step = heldStep;
-            const int unit = step < 16 ? step : (pos & 3) == 0 && ! filterEnv.stageEndsWithin (17) ? 16 : 4;
+            const int unit = step < 16 ? step : (pos & 3) == 0 && ! envOctaves.move.active && ! filterEnv.stageEndsWithin (17) ? 16 : 4;
             const int len = juce::jmin (n - done, unit - (int) (pos & (unit - 1)));
             if (heldFirst || (pos & (step - 1)) == 0)
             {
@@ -1760,7 +1858,7 @@ private:
                 double f, q;
                 currentFQ (f, q);
                 const double way = filterEnv.getStage() == 1 ? 1.0 : -1.0;   // the attack rises, the others fall
-                const double next = f * std::exp2 (way * (double) filterEnvAmount * 7.0 * (double) filterEnv.getStageRate() * (double) step);
+                const double next = f * std::exp2 (way * (double) amountInUse * 7.0 * (double) filterEnv.getStageRate() * (double) step);
                 // Below Q 0.7 the filter's faster pole comes near the Nyquist frequency at lower cutoffs.
                 const bool svf = juce::jmax (f, next) > border * juce::jmin (1.0, q / 0.7);
                 if (svf != fenvSvf)
@@ -2047,6 +2145,7 @@ private:
     void finishFilterMove() noexcept
     {
         lfoPath = dfLoad = dfNote = svfOn = fenvSvf = fenvHold = false;
+        endAmountMove();
         if (! filterMoving)
             return;
         filterMoving = false;
@@ -2078,7 +2177,7 @@ private:
         float fC = voiceBase, qC = resoTarget;
         if (const auto* lc = blockCtx->lfo)
             lfoFilterAt (*lc, lfoNotes, lc->notePath ? lfoNumNotes : 0, at, fC, qC);
-        const float  eff = juce::jlimit (20.0f, (float) (sr * 0.49), fC * std::exp2f (fenv * filterEnvAmount * 7.0f));
+        const float  eff = withEnvelope (fC, fenv, sr);
         const double fq  = corrF.active ? juce::jlimit (20.0, sr * 0.49, std::exp2 (std::log2 ((double) eff) + corrF.s2)) : (double) eff;
         const double qq  = corrQ.active ? juce::jlimit (0.1, 10.0, std::exp2 (std::log2 ((double) qC) + corrQ.s2)) : (double) qC;
        #if RDH_TEST_HOOKS
@@ -2213,6 +2312,7 @@ private:
         {
             if (corrF.active) corrF.step();
             if (corrQ.active) corrQ.step();
+            if (envOctaves.move.active) stepAmount();
             for (auto& k : knob) k.step();
         }
         if (dfWarm < 2)   // entering: two samples as the transposed form, collecting the history
@@ -2290,6 +2390,7 @@ private:
             }
             if (corrF.active) corrF.step();
             if (corrQ.active) corrQ.step();
+            if (envOctaves.move.active) stepAmount();
         }
 
         if (dfWarm < 2)   // entering: two samples as the transposed form, collecting the history
@@ -2305,7 +2406,7 @@ private:
             return y;
         }
 
-        const bool settled = ! corrF.active && ! corrQ.active && ! fenvCorr.active && pos >= fineUntil && pos >= moveUntil
+        const bool settled = ! corrF.active && ! corrQ.active && ! fenvCorr.active && ! envOctaves.move.active && pos >= fineUntil && pos >= moveUntil
                           && ! (filterMoveLegacy && (legF.active || legQ.active));
         if (settled && (filterMoveLegacy || boundary))
         {
@@ -2334,7 +2435,7 @@ private:
             }
             else
             {
-                lf = std::log2 ((double) juce::jlimit (20.0f, (float) (sr * 0.49), voiceBase * std::exp2f (fenv * filterEnvAmount * 7.0f)));
+                lf = std::log2 ((double) withEnvelope (voiceBase, fenv, sr));
                 lq = std::log2 ((double) resoTarget);
             }
             double fq = juce::jlimit (20.0, sr * 0.49, std::exp2 (lf + corrF.s2));
@@ -2523,11 +2624,43 @@ private:
 
         void to (float was, float now) noexcept
         {
-            if (juce::exactlyEqual (was, now))
-                return;
-            move.moveTo (std::log2 ((double) was), std::log2 ((double) now));
+            if (! juce::exactlyEqual (was, now))
+                toLog (std::log2 ((double) was), std::log2 ((double) now));
+        }
+
+        void toLog (double was, double now) noexcept
+        {
+            move.moveTo (was, now);
             begin();
         }
+
+        // For withEnvelope, whose limits cut what the value gives. The value moved to
+        // `at`, with the speed it has; how far (log2) what it gives goes from `a` to
+        // `b` for one of its own steps; and a speed that keeps the first's (at most 4
+        // times its own: nothing moves where a limit holds both).
+        void place (double at) noexcept
+        {
+            move.s1 += at - move.s2;
+            move.s2 = at;
+        }
+
+        double rate (float a, float b) const noexcept { return std::abs (start) > 0.0 ? std::log2 ((double) a / b) / start : 0.0; }
+
+        void speedBy (double was, double now) noexcept
+        {
+            if (now > 0.0)
+                move.s1 = move.s2 + (move.s1 - move.s2) * juce::jmin (4.0, was / now);
+        }
+
+        // A new target next to the value while it still moves fast: the scale is taken
+        // over 0.01 octaves at least, not from the rounding of two equal values.
+        void widen() noexcept
+        {
+            if (std::abs (start) < 0.01)
+                start = start < 0.0 ? -0.01 : 0.01;
+        }
+
+        double comesFrom() const noexcept { return move.target + start; }   // in log2
 
         // Every 16 samples. A speed kept from an earlier change can carry the
         // glide on past where it came from, or past the target: then it comes
@@ -2559,6 +2692,12 @@ private:
         double start = 0.0;
     };
     KnobGlide knob[2];
+    // The filter envelope's amount on its way, in octaves at the envelope's full
+    // value (withEnvelope); only while the voice's filter moves. Not KnobGlide's own
+    // step(): past where it comes from or its target it goes on in the same scale, as
+    // corrF would, and what is past shrinks with the envelope as the rest does.
+    KnobGlide envOctaves;
+    float     amountInUse = 0.0f;   // filterEnvAmount, or where it is on its way there
     // The old settings' filter values at the block's first multiple of 16, and
     // the corrections before the join (lfoFilterBlock -> beginVoiceFilterMove).
     bool   joinHave = false;
