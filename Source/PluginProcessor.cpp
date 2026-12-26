@@ -1242,7 +1242,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
     const bool voiceFilterMove = voiceFilterPath && ! switchedAtZero
                               && (enteringVoicePath || cutoffParamChanged
                                   || (prevP != nullptr && (! juce::exactlyEqual (prevP->resonance, resonance)
-                                                           || ! juce::exactlyEqual (prevP->fenvAmount, fenvAmount))));
+                                                           || (! fenvOn && ! juce::exactlyEqual (prevP->fenvAmount, fenvAmount)))));   // only when the amount goes to 0: otherwise setFilterEnvAmount moves the amount itself
     const bool egStarts = enteringVoicePath && fenvOn && prevP != nullptr && std::abs (prevP->fenvAmount) < 1.0e-4f;
 
     voiceCtx.rampsAllowed = ! switchedAtZero;
@@ -1286,7 +1286,7 @@ void RdhSynthAudioProcessor::renderBlock (juce::AudioBuffer<float>& buffer,
             v->setFilterEnvParamsSustainChanged (fenvParams, voiceFilterPath);
         else
             v->setFilterEnvParams (fenvParams);
-        v->setFilterEnvAmount (fenvAmount);
+        v->setFilterEnvAmount (fenvAmount, voiceFilterPath);
         if (! noteCtx.active)   // per-note evaluation sets each voice's own below
             v->setFilterTarget (cutoffEff, resoEff, voiceFilterPath);
         v->setPitchModFactor  ((double) pitchFactor);
